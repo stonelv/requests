@@ -67,26 +67,128 @@ if typing.TYPE_CHECKING:
     from .models import PreparedRequest
 
 
-class LockWrapper:
+class RequestFlight:
     """
-    带引用计数的锁包装器。
+    包装一个"正在飞行中"的请求。
 
-    用于解决"删除锁后创建新锁导致同 key 并发"的竞态问题。
+    所有同 key 的线程共享这个对象。第一个线程执行真实请求，
+    其他线程等待结果。使用 Condition 机制协调，确保同 key 只触发一次请求。
 
-    引用计数规则：
-    - 线程获取锁时：ref_count + 1
-    - 线程释放锁时：ref_count - 1
-    - 只有当 ref_count == 0 时，才能从字典中删除此锁
+    工作机制：
+    1. 第一个获取到 RequestFlight 的线程标记 in_flight = True，执行真实请求
+    2. 其他线程通过 Condition 等待第一个线程完成
+    3. 第一个线程完成后，设置 response/exception 并通知所有等待线程
+    4. ref_count 管理 RequestFlight 的生命周期，确保只在无人使用时才删除
 
-    这样可以确保：只要有线程在使用/等待这个锁，锁就不会被删除，
-    同 key 的所有线程必然使用同一个锁对象。
+    关键特性：
+    - 只要有线程在使用/等待这个 RequestFlight，它就不会被删除
+    - 同 key 的所有线程必然使用同一个 RequestFlight 对象
+    - 彻底解决"锁被删后新建"的竞态问题
     """
 
-    __slots__ = ("lock", "ref_count")
+    __slots__ = (
+        "_lock",
+        "_condition",
+        "_in_flight",
+        "_response",
+        "_exception",
+        "_ref_count",
+    )
 
     def __init__(self):
-        self.lock = threading.Lock()
-        self.ref_count = 0
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._in_flight = False
+        self._response = None
+        self._exception = None
+        self._ref_count = 0
+
+    @property
+    def in_flight(self) -> bool:
+        """是否有请求正在执行中"""
+        return self._in_flight
+
+    @property
+    def ref_count(self) -> int:
+        """引用计数"""
+        return self._ref_count
+
+    def acquire(self) -> None:
+        """增加引用计数"""
+        with self._lock:
+            self._ref_count += 1
+
+    def release(self) -> bool:
+        """
+        减少引用计数。
+
+        :return: 如果引用计数变为 0，返回 True（表示可以删除）
+        """
+        with self._lock:
+            self._ref_count -= 1
+            return self._ref_count == 0
+
+    def try_start_flight(self) -> bool:
+        """
+        尝试开始飞行（标记为 in_flight）。
+
+        :return: 如果成功标记（我是第一个），返回 True；如果已有请求在飞，返回 False
+        """
+        with self._lock:
+            if self._in_flight:
+                return False
+            self._in_flight = True
+            return True
+
+    def set_result(self, response: Response) -> None:
+        """
+        设置请求结果并通知所有等待的线程。
+
+        :param response: 成功的响应
+        """
+        with self._lock:
+            self._response = response
+            self._in_flight = False
+            self._condition.notify_all()
+
+    def set_exception(self, exception: Exception) -> None:
+        """
+        设置请求异常并通知所有等待的线程。
+
+        :param exception: 发生的异常
+        """
+        with self._lock:
+            self._exception = exception
+            self._in_flight = False
+            self._condition.notify_all()
+
+    def wait_for_completion(self) -> Response:
+        """
+        等待请求完成。
+
+        :return: 请求成功的 Response
+        :raises: 请求失败时抛出的异常
+        """
+        with self._lock:
+            while self._response is None and self._exception is None:
+                self._condition.wait()
+            
+            if self._exception is not None:
+                raise self._exception
+            return self._response
+
+    def get_result_if_ready(self) -> Optional[Response]:
+        """
+        非阻塞地获取结果（如果已就绪）。
+
+        :return: 如果结果已就绪返回 Response，否则返回 None
+        """
+        with self._lock:
+            if self._response is not None:
+                return self._response
+            if self._exception is not None:
+                raise self._exception
+            return None
 
 
 class CacheEntry:
@@ -896,7 +998,7 @@ class CacheAdapter(BaseAdapter):
     特性：
     - 按 URL + 参数生成缓存键（参数自动排序，保证 ?a=1&b=2 和 ?b=2&a=1 为同一键）
     - 支持 TTL 过期
-    - 并发同键只触发一次真实请求（双重检查锁定 + 请求完成后清理锁）
+    - 并发同键只触发一次真实请求（RequestFlight + Condition 机制）
     - 缓存层可替换（需实现 BaseCache 接口）
     - 支持手动失效（按 key、按 URL、全部清空）
     - 命中统计（由 CacheAdapter 自己维护，缓存后端无需关心）
@@ -907,12 +1009,17 @@ class CacheAdapter(BaseAdapter):
     3. 重新组装规范化的 URL
     4. 使用 SHA256(Method|NormalizedURL) 生成最终缓存键
 
-    并发锁机制：
-    - 每个 cache_key 有独立的锁（LockWrapper 包装）
-    - 双重检查锁定：锁外快速检查 -> 竞争锁 -> 锁内再次检查
-    - 引用计数：只要有线程在使用/等待锁，锁就不会被删除
-    - 请求完成后减少引用计数：只有 ref_count == 0 时才删除锁
-    - 彻底解决"删除锁后创建新锁导致同 key 并发"的竞态问题
+    并发请求机制（RequestFlight + Condition）：
+    - 每个 cache_key 有独立的 RequestFlight 对象
+    - 第一个获取到 RequestFlight 的线程标记 in_flight = True，执行真实请求
+    - 其他线程通过 Condition 等待第一个线程完成
+    - 第一个线程完成后，设置 response/exception 并通知所有等待线程
+    - ref_count 管理 RequestFlight 的生命周期：
+      - 线程获取 flight 时：ref_count + 1
+      - 线程释放 flight 时：ref_count - 1
+      - 只有当 ref_count == 0 时，才从字典中删除此 flight
+    - 关键保证：只要有线程在使用/等待这个 flight，它就不会被删除
+    - 彻底解决"flight 被删后新建导致同 key 并发"的竞态问题
 
     :param cache: 缓存层实现，默认使用 InMemoryCache
     :param ttl: 默认存活时间（秒），默认 300 秒
@@ -940,8 +1047,8 @@ class CacheAdapter(BaseAdapter):
         self._cache_methods = set(m.upper() for m in cache_methods)
         self._adapter = adapter if adapter is not None else HTTPAdapter(**kwargs)
         
-        self._request_locks: Dict[str, LockWrapper] = {}
-        self._locks_lock = threading.RLock()
+        self._flights: Dict[str, RequestFlight] = {}
+        self._flights_lock = threading.RLock()
         
         self._hits = 0
         self._misses = 0
@@ -964,40 +1071,37 @@ class CacheAdapter(BaseAdapter):
             parsed = parsed._replace(query=normalized_query)
         return urlunsplit(parsed)
 
-    def _acquire_lock(self, key: str) -> LockWrapper:
+    def _get_flight(self, key: str) -> RequestFlight:
         """
-        获取锁并增加引用计数。
+        获取或创建 RequestFlight 并增加引用计数。
 
-        原子操作：获取锁字典的锁 -> 检查/创建 LockWrapper -> 增加 ref_count -> 释放锁字典的锁。
+        原子操作：获取 flights 字典的锁 -> 检查/创建 RequestFlight -> 增加 ref_count -> 释放字典的锁。
 
-        关键：只要有线程调用了 _acquire_lock，ref_count > 0，锁就不会被删除。
-        这保证了同 key 的所有线程都使用同一个锁对象。
-
-        :return: LockWrapper 对象（注意：调用者需要使用 lock_wrapper.lock 进行同步）
+        关键：只要有线程调用了 _get_flight，ref_count > 0，flight 就不会被删除。
+        这保证了同 key 的所有线程都使用同一个 RequestFlight 对象。
         """
-        with self._locks_lock:
-            if key not in self._request_locks:
-                self._request_locks[key] = LockWrapper()
-            wrapper = self._request_locks[key]
-            wrapper.ref_count += 1
-            return wrapper
+        with self._flights_lock:
+            if key not in self._flights:
+                self._flights[key] = RequestFlight()
+            flight = self._flights[key]
+            flight.acquire()
+            return flight
 
-    def _release_lock(self, key: str) -> None:
+    def _put_flight(self, key: str) -> None:
         """
-        减少引用计数，如果计数为零则删除锁。
+        减少引用计数，如果计数为零则删除 flight。
 
-        原子操作：获取锁字典的锁 -> 减少 ref_count -> 如果 ref_count == 0 则删除 -> 释放锁字典的锁。
+        原子操作：获取 flights 字典的锁 -> 减少 ref_count -> 如果 ref_count == 0 则删除 -> 释放字典的锁。
 
-        关键：只有当没有线程在使用/等待这个锁（ref_count == 0）时，才会删除锁。
-        这彻底解决了"删除锁后创建新锁导致同 key 并发"的竞态问题。
+        关键：只有当没有线程在使用/等待这个 flight（ref_count == 0）时，才会删除。
+        这彻底解决了"flight 被删后新建导致同 key 并发"的竞态问题。
         """
-        with self._locks_lock:
-            if key not in self._request_locks:
+        with self._flights_lock:
+            if key not in self._flights:
                 return
-            wrapper = self._request_locks[key]
-            wrapper.ref_count -= 1
-            if wrapper.ref_count == 0:
-                del self._request_locks[key]
+            flight = self._flights[key]
+            if flight.release():
+                del self._flights[key]
 
     def _generate_cache_key(self, request: "PreparedRequest") -> str:
         """
@@ -1054,11 +1158,19 @@ class CacheAdapter(BaseAdapter):
             self._record_hit()
             return cached_response
 
-        lock_wrapper = self._acquire_lock(cache_key)
+        flight = self._get_flight(cache_key)
         try:
-            with lock_wrapper.lock:
+            is_leader = flight.try_start_flight()
+            
+            if not is_leader:
+                response = flight.wait_for_completion()
+                self._record_hit()
+                return response
+
+            try:
                 cached_response = self._cache.get(cache_key)
                 if cached_response is not None:
+                    flight.set_result(cached_response)
                     self._record_hit()
                     return cached_response
 
@@ -1078,9 +1190,13 @@ class CacheAdapter(BaseAdapter):
                     self._cache.set(cache_key, response, self._ttl)
                     self._record_set()
 
+                flight.set_result(response)
                 return response
+            except Exception as e:
+                flight.set_exception(e)
+                raise
         finally:
-            self._release_lock(cache_key)
+            self._put_flight(cache_key)
 
     def close(self):
         self._adapter.close()
