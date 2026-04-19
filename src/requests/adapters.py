@@ -89,25 +89,16 @@ class BaseCache(ABC):
     """
     缓存层抽象基类。
 
-    所有自定义缓存实现都必须继承此类并实现所有抽象方法。
+    所有自定义缓存实现（如 Redis、Memcached、数据库缓存等）
+    都必须继承此类并实现核心抽象方法。
+
+    注意：统计功能由 CacheAdapter 维护，缓存后端无需关心。
     """
 
     @abstractmethod
     def get(self, key: str) -> Optional[Response]:
         """
-        获取缓存的响应（自动更新统计信息）。
-
-        :param key: 缓存键
-        :return: 缓存的 Response 对象，如果不存在或已过期则返回 None
-        """
-        pass
-
-    @abstractmethod
-    def get_quietly(self, key: str) -> Optional[Response]:
-        """
-        获取缓存的响应（不更新统计信息）。
-
-        用于双重检查锁定等场景，配合 record_hit/record_miss 使用。
+        获取缓存的响应。
 
         :param key: 缓存键
         :return: 缓存的 Response 对象，如果不存在或已过期则返回 None
@@ -140,24 +131,16 @@ class BaseCache(ABC):
         """清空所有缓存。"""
         pass
 
-    @abstractmethod
     def stats(self) -> Dict[str, Any]:
         """
-        获取缓存统计信息。
+        获取缓存统计信息（可选实现）。
 
-        :return: 包含 hits、misses、sets、deletes、hit_rate、size、maxsize 的字典
+        自定义缓存后端可以选择实现此方法以提供额外的统计信息。
+        CacheAdapter 会维护自己的统计信息作为兜底。
+
+        :return: 包含统计信息的字典
         """
-        pass
-
-    @abstractmethod
-    def record_hit(self) -> None:
-        """记录一次缓存命中。"""
-        pass
-
-    @abstractmethod
-    def record_miss(self) -> None:
-        """记录一次缓存未命中。"""
-        pass
+        return {}
 
 
 class InMemoryCache(BaseCache):
@@ -168,7 +151,6 @@ class InMemoryCache(BaseCache):
     - LRU 淘汰策略：超过 maxsize 时淘汰最久未使用的缓存
     - TTL 过期：支持按秒设置缓存存活时间
     - 线程安全：使用 RLock 保证并发安全
-    - 命中统计：记录 hits、misses、sets、deletes
 
     :param maxsize: 最大缓存条目数，默认 1000
     """
@@ -211,30 +193,16 @@ class InMemoryCache(BaseCache):
                 copied.cookies.set_cookie(cookie)
         return copied
 
-    def get_quietly(self, key: str) -> Optional[Response]:
-        with self._lock:
-            self._cleanup_expired()
-            if key in self._cache:
-                entry = self._cache[key]
-                if not entry.is_expired:
-                    self._cache.move_to_end(key)
-                    return self._copy_response(entry.response)
-                else:
-                    del self._cache[key]
-            return None
-
     def get(self, key: str) -> Optional[Response]:
         with self._lock:
             self._cleanup_expired()
             if key in self._cache:
                 entry = self._cache[key]
                 if not entry.is_expired:
-                    self._hits += 1
                     self._cache.move_to_end(key)
                     return self._copy_response(entry.response)
                 else:
                     del self._cache[key]
-            self._misses += 1
             return None
 
     def set(self, key: str, response: Response, ttl: Optional[float] = None) -> None:
@@ -242,45 +210,24 @@ class InMemoryCache(BaseCache):
             self._evict_if_needed()
             cached_response = self._copy_response(response)
             self._cache[key] = CacheEntry(cached_response, ttl)
-            self._sets += 1
 
     def delete(self, key: str) -> bool:
         with self._lock:
             if key in self._cache:
                 del self._cache[key]
-                self._deletes += 1
                 return True
             return False
 
     def clear(self) -> None:
         with self._lock:
             self._cache.clear()
-            self._hits = 0
-            self._misses = 0
-            self._sets = 0
-            self._deletes = 0
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            total = self._hits + self._misses
-            hit_rate = (self._hits / total * 100) if total > 0 else 0.0
             return {
-                "hits": self._hits,
-                "misses": self._misses,
-                "sets": self._sets,
-                "deletes": self._deletes,
-                "hit_rate": round(hit_rate, 2),
                 "size": len(self._cache),
                 "maxsize": self._maxsize,
             }
-
-    def record_hit(self) -> None:
-        with self._lock:
-            self._hits += 1
-
-    def record_miss(self) -> None:
-        with self._lock:
-            self._misses += 1
 
 try:
     from urllib3.contrib.socks import SOCKSProxyManager
@@ -930,16 +877,21 @@ class CacheAdapter(BaseAdapter):
     特性：
     - 按 URL + 参数生成缓存键（参数自动排序，保证 ?a=1&b=2 和 ?b=2&a=1 为同一键）
     - 支持 TTL 过期
-    - 并发同键只触发一次真实请求（双重检查锁定）
+    - 并发同键只触发一次真实请求（双重检查锁定 + 请求完成后清理锁）
     - 缓存层可替换（需实现 BaseCache 接口）
     - 支持手动失效（按 key、按 URL、全部清空）
-    - 命中统计
+    - 命中统计（由 CacheAdapter 自己维护，缓存后端无需关心）
 
     缓存键生成规则：
     1. 解析 URL，提取 scheme、netloc、path、query、fragment
     2. 对 query 参数进行排序（保证参数顺序不影响缓存键）
     3. 重新组装规范化的 URL
     4. 使用 SHA256(Method|NormalizedURL) 生成最终缓存键
+
+    并发锁机制：
+    - 每个 cache_key 有独立的锁
+    - 双重检查锁定：锁外快速检查 -> 竞争锁 -> 锁内再次检查
+    - 请求完成后立即清理锁：避免锁字典无界增长，同时保证"同 key 单飞"
 
     :param cache: 缓存层实现，默认使用 InMemoryCache
     :param ttl: 默认存活时间（秒），默认 300 秒
@@ -966,8 +918,15 @@ class CacheAdapter(BaseAdapter):
         self._ttl = ttl if ttl is not None else self.DEFAULT_TTL
         self._cache_methods = set(m.upper() for m in cache_methods)
         self._adapter = adapter if adapter is not None else HTTPAdapter(**kwargs)
-        self._request_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        
+        self._request_locks: Dict[str, threading.Lock] = {}
         self._locks_lock = threading.RLock()
+        
+        self._hits = 0
+        self._misses = 0
+        self._sets = 0
+        self._deletes = 0
+        self._stats_lock = threading.RLock()
 
     def _normalize_url(self, url: str) -> str:
         """
@@ -988,19 +947,22 @@ class CacheAdapter(BaseAdapter):
         """
         获取或创建请求锁。
 
-        使用 LRU 策略管理锁字典，防止无界增长。
+        锁字典只包含"正在进行中"的 key，不会无界增长，
+        因为请求完成后会立即清理锁。
         """
         with self._locks_lock:
-            if key in self._request_locks:
-                self._request_locks.move_to_end(key)
-                return self._request_locks[key]
-            
-            if len(self._request_locks) >= MAX_LOCKS:
-                self._request_locks.popitem(last=False)
-            
-            lock = threading.Lock()
-            self._request_locks[key] = lock
-            return lock
+            if key not in self._request_locks:
+                self._request_locks[key] = threading.Lock()
+            return self._request_locks[key]
+
+    def _remove_lock(self, key: str) -> None:
+        """
+        移除指定 key 的锁。
+
+        在请求完成后调用，避免锁字典无界增长。
+        """
+        with self._locks_lock:
+            self._request_locks.pop(key, None)
 
     def _generate_cache_key(self, request: "PreparedRequest") -> str:
         """
@@ -1021,6 +983,22 @@ class CacheAdapter(BaseAdapter):
                 return False
         return True
 
+    def _record_hit(self) -> None:
+        with self._stats_lock:
+            self._hits += 1
+
+    def _record_miss(self) -> None:
+        with self._stats_lock:
+            self._misses += 1
+
+    def _record_set(self) -> None:
+        with self._stats_lock:
+            self._sets += 1
+
+    def _record_delete(self) -> None:
+        with self._stats_lock:
+            self._deletes += 1
+
     def send(
         self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None
     ):
@@ -1036,34 +1014,38 @@ class CacheAdapter(BaseAdapter):
 
         cache_key = self._generate_cache_key(request)
         
-        cached_response = self._cache.get_quietly(cache_key)
+        cached_response = self._cache.get(cache_key)
         if cached_response is not None:
-            self._cache.record_hit()
+            self._record_hit()
             return cached_response
 
         request_lock = self._get_or_create_lock(cache_key)
-        with request_lock:
-            cached_response = self._cache.get_quietly(cache_key)
-            if cached_response is not None:
-                self._cache.record_hit()
-                return cached_response
+        try:
+            with request_lock:
+                cached_response = self._cache.get(cache_key)
+                if cached_response is not None:
+                    self._record_hit()
+                    return cached_response
 
-            self._cache.record_miss()
-            response = self._adapter.send(
-                request,
-                stream=stream,
-                timeout=timeout,
-                verify=verify,
-                cert=cert,
-                proxies=proxies,
-            )
+                self._record_miss()
+                response = self._adapter.send(
+                    request,
+                    stream=stream,
+                    timeout=timeout,
+                    verify=verify,
+                    cert=cert,
+                    proxies=proxies,
+                )
 
-            if self._should_cache(request, response):
-                if not stream:
-                    _ = response.content
-                self._cache.set(cache_key, response, self._ttl)
+                if self._should_cache(request, response):
+                    if not stream:
+                        _ = response.content
+                    self._cache.set(cache_key, response, self._ttl)
+                    self._record_set()
 
-            return response
+                return response
+        finally:
+            self._remove_lock(cache_key)
 
     def close(self):
         self._adapter.close()
@@ -1073,19 +1055,43 @@ class CacheAdapter(BaseAdapter):
         return self._cache
 
     def invalidate(self, key: str) -> bool:
-        return self._cache.delete(key)
+        result = self._cache.delete(key)
+        if result:
+            self._record_delete()
+        return result
 
     def invalidate_url(self, url: str, method: str = "GET") -> bool:
         from .models import Request
         req = Request(method=method.upper(), url=url).prepare()
         key = self._generate_cache_key(req)
-        return self._cache.delete(key)
+        return self.invalidate(key)
 
     def invalidate_all(self) -> None:
         self._cache.clear()
+        with self._stats_lock:
+            self._hits = 0
+            self._misses = 0
+            self._sets = 0
+            self._deletes = 0
 
     def stats(self) -> Dict[str, Any]:
-        return self._cache.stats()
+        with self._stats_lock:
+            total = self._hits + self._misses
+            hit_rate = (self._hits / total * 100) if total > 0 else 0.0
+            
+            result = {
+                "hits": self._hits,
+                "misses": self._misses,
+                "sets": self._sets,
+                "deletes": self._deletes,
+                "hit_rate": round(hit_rate, 2),
+            }
+            
+            cache_stats = self._cache.stats()
+            if cache_stats:
+                result["cache_backend"] = cache_stats
+            
+            return result
 
     def __getattr__(self, name):
         return getattr(self._adapter, name)
