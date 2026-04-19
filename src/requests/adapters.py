@@ -6,10 +6,17 @@ This module contains the transport adapters that Requests uses to define
 and maintain connections.
 """
 
+import hashlib
 import os.path
+import pickle
 import socket  # noqa: F401
+import threading
+import time
 import typing
 import warnings
+from abc import ABC, abstractmethod
+from collections import OrderedDict
+from typing import Any, Dict, Optional, Tuple, Union
 
 from urllib3.exceptions import ClosedPoolError, ConnectTimeoutError
 from urllib3.exceptions import HTTPError as _HTTPError
@@ -54,6 +61,148 @@ from .utils import (
     select_proxy,
     urldefragauth,
 )
+
+
+if typing.TYPE_CHECKING:
+    from .models import PreparedRequest
+
+
+class CacheEntry:
+    __slots__ = ("response", "expires_at", "created_at")
+
+    def __init__(self, response: Response, ttl: Optional[float] = None):
+        self.response = response
+        self.created_at = time.time()
+        self.expires_at = self.created_at + ttl if ttl is not None else None
+
+    @property
+    def is_expired(self) -> bool:
+        if self.expires_at is None:
+            return False
+        return time.time() > self.expires_at
+
+
+class BaseCache(ABC):
+    @abstractmethod
+    def get(self, key: str) -> Optional[Response]:
+        pass
+
+    @abstractmethod
+    def set(self, key: str, response: Response, ttl: Optional[float] = None) -> None:
+        pass
+
+    @abstractmethod
+    def delete(self, key: str) -> bool:
+        pass
+
+    @abstractmethod
+    def clear(self) -> None:
+        pass
+
+    @abstractmethod
+    def stats(self) -> Dict[str, Any]:
+        pass
+
+
+class InMemoryCache(BaseCache):
+    def __init__(self, maxsize: int = 1000):
+        self._cache: OrderedDict[str, CacheEntry] = OrderedDict()
+        self._maxsize = maxsize
+        self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+        self._sets = 0
+        self._deletes = 0
+
+    def _evict_if_needed(self) -> None:
+        while len(self._cache) >= self._maxsize:
+            self._cache.popitem(last=False)
+
+    def _cleanup_expired(self) -> None:
+        keys_to_delete = [key for key, entry in self._cache.items() if entry.is_expired]
+        for key in keys_to_delete:
+            del self._cache[key]
+
+    def _get_without_stats(self, key: str) -> Optional[Response]:
+        with self._lock:
+            self._cleanup_expired()
+            if key in self._cache:
+                entry = self._cache[key]
+                if not entry.is_expired:
+                    self._cache.move_to_end(key)
+                    return self._copy_response(entry.response)
+                else:
+                    del self._cache[key]
+            return None
+
+    def get(self, key: str) -> Optional[Response]:
+        with self._lock:
+            self._cleanup_expired()
+            if key in self._cache:
+                entry = self._cache[key]
+                if not entry.is_expired:
+                    self._hits += 1
+                    self._cache.move_to_end(key)
+                    return self._copy_response(entry.response)
+                else:
+                    del self._cache[key]
+            self._misses += 1
+            return None
+
+    def set(self, key: str, response: Response, ttl: Optional[float] = None) -> None:
+        with self._lock:
+            self._evict_if_needed()
+            cached_response = self._copy_response(response)
+            self._cache[key] = CacheEntry(cached_response, ttl)
+            self._sets += 1
+
+    def delete(self, key: str) -> bool:
+        with self._lock:
+            if key in self._cache:
+                del self._cache[key]
+                self._deletes += 1
+                return True
+            return False
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+            self._sets = 0
+            self._deletes = 0
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            total = self._hits + self._misses
+            hit_rate = (self._hits / total * 100) if total > 0 else 0.0
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "sets": self._sets,
+                "deletes": self._deletes,
+                "hit_rate": round(hit_rate, 2),
+                "size": len(self._cache),
+                "maxsize": self._maxsize,
+            }
+
+    def _copy_response(self, response: Response) -> Response:
+        try:
+            return pickle.loads(pickle.dumps(response))
+        except (pickle.PicklingError, TypeError):
+            copied = Response()
+            copied.status_code = response.status_code
+            copied.headers = CaseInsensitiveDict(response.headers)
+            copied.url = response.url
+            copied.history = list(response.history)
+            copied.encoding = response.encoding
+            copied.reason = response.reason
+            copied.cookies = response.cookies.copy()
+            copied.elapsed = response.elapsed
+            copied.request = response.request
+            copied._content = response._content if response._content is not False else False
+            copied._content_consumed = response._content_consumed
+            return copied
 
 try:
     from urllib3.contrib.socks import SOCKSProxyManager
@@ -694,3 +843,116 @@ class HTTPAdapter(BaseAdapter):
                 raise
 
         return self.build_response(request, resp)
+
+
+class CacheAdapter(BaseAdapter):
+    DEFAULT_TTL = 300
+
+    def __init__(
+        self,
+        cache: Optional[BaseCache] = None,
+        ttl: Optional[float] = None,
+        cache_methods: Tuple[str, ...] = ("GET",),
+        adapter: Optional[HTTPAdapter] = None,
+        **kwargs,
+    ):
+        super().__init__()
+        self._cache = cache if cache is not None else InMemoryCache()
+        self._ttl = ttl if ttl is not None else self.DEFAULT_TTL
+        self._cache_methods = set(cache_methods)
+        self._adapter = adapter if adapter is not None else HTTPAdapter(**kwargs)
+        self._request_locks: Dict[str, threading.Lock] = {}
+        self._locks_lock = threading.RLock()
+
+    def _get_or_create_lock(self, key: str) -> threading.Lock:
+        with self._locks_lock:
+            if key not in self._request_locks:
+                self._request_locks[key] = threading.Lock()
+            return self._request_locks[key]
+
+    def _generate_cache_key(self, request: "PreparedRequest") -> str:
+        url = request.url
+        method = request.method
+        key_parts = [method.upper(), url]
+        key_string = "|".join(key_parts)
+        return hashlib.sha256(key_string.encode("utf-8")).hexdigest()
+
+    def _should_cache(self, request: "PreparedRequest", response: Optional[Response] = None) -> bool:
+        if request.method.upper() not in self._cache_methods:
+            return False
+        if response is not None:
+            if response.status_code not in (200, 203, 204, 206, 300, 301, 404, 405, 410, 414, 501):
+                return False
+        return True
+
+    def send(
+        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None
+    ):
+        if not self._should_cache(request):
+            return self._adapter.send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+
+        cache_key = self._generate_cache_key(request)
+        
+        cached_response = self._cache._get_without_stats(cache_key)
+        if cached_response is not None:
+            self._cache._hits += 1
+            return cached_response
+
+        request_lock = self._get_or_create_lock(cache_key)
+        with request_lock:
+            cached_response = self._cache._get_without_stats(cache_key)
+            if cached_response is not None:
+                self._cache._hits += 1
+                return cached_response
+
+            self._cache._misses += 1
+            
+            response = self._adapter.send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+
+            if self._should_cache(request, response):
+                if not stream:
+                    _ = response.content
+                self._cache.set(cache_key, response, self._ttl)
+            else:
+                self._cache._sets -= 1
+
+            return response
+
+    def close(self):
+        self._adapter.close()
+
+    @property
+    def cache(self) -> BaseCache:
+        return self._cache
+
+    def invalidate(self, key: str) -> bool:
+        return self._cache.delete(key)
+
+    def invalidate_url(self, url: str, method: str = "GET") -> bool:
+        from .models import Request, PreparedRequest
+        req = Request(method=method.upper(), url=url).prepare()
+        key = self._generate_cache_key(req)
+        return self._cache.delete(key)
+
+    def invalidate_all(self) -> None:
+        self._cache.clear()
+
+    def stats(self) -> Dict[str, Any]:
+        return self._cache.stats()
+
+    def __getattr__(self, name):
+        return getattr(self._adapter, name)
