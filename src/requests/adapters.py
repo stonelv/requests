@@ -920,6 +920,9 @@ class HTTPAdapter(BaseAdapter):
                 if not isinstance(e.reason, NewConnectionError):
                     raise ConnectTimeout(e, request=request)
 
+            if isinstance(e.reason, ReadTimeoutError):
+                raise ReadTimeout(e, request=request)
+
             if isinstance(e.reason, ResponseError):
                 raise RetryError(e, request=request)
 
