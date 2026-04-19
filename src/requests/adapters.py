@@ -72,6 +72,183 @@ DEFAULT_POOLSIZE = 10
 DEFAULT_RETRIES = 0
 DEFAULT_POOL_TIMEOUT = None
 
+DEFAULT_RETRY_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+DEFAULT_RETRY_METHODS = frozenset(
+    {"DELETE", "GET", "HEAD", "OPTIONS", "PUT", "TRACE"}
+)
+
+
+class RetryConfig:
+    """
+    Configuration class for request retry behavior.
+
+    This class provides a user-friendly interface to configure retry
+    behavior, including which error types to retry on, maximum retry
+    attempts, backoff intervals, and jitter.
+
+    :param max_retries: Maximum number of retry attempts. Set to 0 to
+        disable retries entirely. Defaults to 0.
+    :type max_retries: int
+
+    :param retry_on_connect: Whether to retry on connection errors
+        (e.g., DNS failures, refused connections). Defaults to True.
+    :type retry_on_connect: bool
+
+    :param retry_on_read: Whether to retry on read timeouts. Defaults to
+        False because read timeouts may indicate the server is processing
+        the request and retrying could cause duplicate operations.
+    :type retry_on_read: bool
+
+    :param retry_on_status: Whether to retry on HTTP error status codes.
+        Defaults to True.
+    :type retry_on_status: bool
+
+    :param status_forcelist: Set of HTTP status codes that should trigger
+        a retry. Defaults to {408, 429, 500, 502, 503, 504}.
+    :type status_forcelist: set
+
+    :param allowed_methods: Set of HTTP methods that are allowed to be
+        retried. By default, all methods except POST are considered
+        idempotent and safe to retry. Defaults to
+        {'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'TRACE'}.
+    :type allowed_methods: set
+
+    :param backoff_factor: A multiplier for exponential backoff between
+        retries. For example, if backoff_factor is 0.5, the delays will
+        be [0.0s, 0.5s, 1.0s, 2.0s, 4.0s, ...]. Defaults to 0 (no backoff).
+    :type backoff_factor: float
+
+    :param backoff_max: Maximum backoff time in seconds. Defaults to 120.
+    :type backoff_max: float
+
+    :param backoff_jitter: Maximum jitter to add to backoff intervals.
+        Jitter helps prevent the "thundering herd" problem when many
+        clients retry simultaneously. Defaults to 0 (no jitter).
+    :type backoff_jitter: float
+
+    :param respect_retry_after_header: Whether to respect the Retry-After
+        header in responses. Defaults to True.
+    :type respect_retry_after_header: bool
+
+    Usage::
+
+      >>> import requests
+      >>> from requests.adapters import RetryConfig, HTTPAdapter
+      >>> config = RetryConfig(
+      ...     max_retries=3,
+      ...     retry_on_read=True,
+      ...     backoff_factor=0.5,
+      ...     backoff_jitter=0.1,
+      ... )
+      >>> s = requests.Session()
+      >>> s.mount('http://', HTTPAdapter(retry_config=config))
+      >>> s.mount('https://', HTTPAdapter(retry_config=config))
+
+    Or using keyword arguments directly with HTTPAdapter::
+
+      >>> adapter = HTTPAdapter(
+      ...     max_retries=3,
+      ...     backoff_factor=0.5,
+      ...     status_forcelist=[500, 502, 503],
+      ... )
+    """
+
+    def __init__(
+        self,
+        max_retries=0,
+        retry_on_connect=True,
+        retry_on_read=False,
+        retry_on_status=True,
+        status_forcelist=None,
+        allowed_methods=None,
+        backoff_factor=0.0,
+        backoff_max=120.0,
+        backoff_jitter=0.0,
+        respect_retry_after_header=True,
+    ):
+        self.max_retries = max_retries
+        self.retry_on_connect = retry_on_connect
+        self.retry_on_read = retry_on_read
+        self.retry_on_status = retry_on_status
+        self.status_forcelist = (
+            status_forcelist
+            if status_forcelist is not None
+            else DEFAULT_RETRY_STATUS_CODES
+        )
+        self.allowed_methods = (
+            allowed_methods
+            if allowed_methods is not None
+            else DEFAULT_RETRY_METHODS
+        )
+        self.backoff_factor = backoff_factor
+        self.backoff_max = backoff_max
+        self.backoff_jitter = backoff_jitter
+        self.respect_retry_after_header = respect_retry_after_header
+
+    def to_urllib3_retry(self):
+        """
+        Convert this RetryConfig to a urllib3 Retry object.
+
+        :return: A urllib3 Retry instance configured with this RetryConfig's settings.
+        :rtype: urllib3.util.retry.Retry
+        """
+        if self.max_retries <= 0:
+            return Retry(0, read=False)
+
+        connect_retries = self.max_retries if self.retry_on_connect else 0
+        read_retries = self.max_retries if self.retry_on_read else 0
+        status_retries = self.max_retries if self.retry_on_status else 0
+
+        return Retry(
+            total=self.max_retries,
+            connect=connect_retries,
+            read=read_retries,
+            status=status_retries,
+            redirect=False,
+            allowed_methods=self.allowed_methods,
+            status_forcelist=self.status_forcelist,
+            backoff_factor=self.backoff_factor,
+            backoff_max=self.backoff_max,
+            backoff_jitter=self.backoff_jitter,
+            respect_retry_after_header=self.respect_retry_after_header,
+            raise_on_status=True,
+            raise_on_redirect=True,
+        )
+
+    @classmethod
+    def from_kwargs(cls, **kwargs):
+        """
+        Create a RetryConfig from keyword arguments.
+
+        This method extracts retry-related parameters from kwargs and
+        creates a RetryConfig instance.
+
+        :param kwargs: Keyword arguments that may include retry parameters.
+        :return: A RetryConfig instance.
+        :rtype: RetryConfig
+        """
+        retry_kwargs = {}
+
+        if "max_retries" in kwargs:
+            retry_kwargs["max_retries"] = kwargs.pop("max_retries")
+
+        for key in [
+            "retry_on_connect",
+            "retry_on_read",
+            "retry_on_status",
+            "status_forcelist",
+            "allowed_methods",
+            "backoff_factor",
+            "backoff_max",
+            "backoff_jitter",
+            "respect_retry_after_header",
+        ]:
+            if key in kwargs:
+                retry_kwargs[key] = kwargs.pop(key)
+
+        return cls(**retry_kwargs)
+
 
 def _urllib3_request_context(
     request: "PreparedRequest",
@@ -155,9 +332,34 @@ class HTTPAdapter(BaseAdapter):
         connections and connection timeouts, never to requests where data has
         made it to the server. By default, Requests does not retry failed
         connections. If you need granular control over the conditions under
-        which we retry a request, import urllib3's ``Retry`` class and pass
-        that instead.
+        which we retry a request, you can pass a :class:`RetryConfig` instance
+        or urllib3's ``Retry`` class.
     :param pool_block: Whether the connection pool should block for connections.
+    :param retry_config: A :class:`RetryConfig` instance for fine-grained
+        control over retry behavior. Takes precedence over `max_retries` if
+        both are provided.
+    :param retry_on_connect: Whether to retry on connection errors. Only used
+        when `max_retries` is specified and `retry_config` is not provided.
+    :param retry_on_read: Whether to retry on read timeouts. Only used when
+        `max_retries` is specified and `retry_config` is not provided.
+    :param retry_on_status: Whether to retry on HTTP error status codes. Only
+        used when `max_retries` is specified and `retry_config` is not provided.
+    :param status_forcelist: Set of HTTP status codes that should trigger a
+        retry. Only used when `max_retries` is specified and `retry_config`
+        is not provided.
+    :param allowed_methods: Set of HTTP methods that are allowed to be retried.
+        Only used when `max_retries` is specified and `retry_config` is not
+        provided.
+    :param backoff_factor: A multiplier for exponential backoff between retries.
+        Only used when `max_retries` is specified and `retry_config` is not
+        provided.
+    :param backoff_max: Maximum backoff time in seconds. Only used when
+        `max_retries` is specified and `retry_config` is not provided.
+    :param backoff_jitter: Maximum jitter to add to backoff intervals. Only
+        used when `max_retries` is specified and `retry_config` is not provided.
+    :param respect_retry_after_header: Whether to respect the Retry-After header.
+        Only used when `max_retries` is specified and `retry_config` is not
+        provided.
 
     Usage::
 
@@ -165,6 +367,25 @@ class HTTPAdapter(BaseAdapter):
       >>> s = requests.Session()
       >>> a = requests.adapters.HTTPAdapter(max_retries=3)
       >>> s.mount('http://', a)
+
+    With fine-grained control using RetryConfig::
+
+      >>> from requests.adapters import RetryConfig, HTTPAdapter
+      >>> config = RetryConfig(
+      ...     max_retries=3,
+      ...     backoff_factor=0.5,
+      ...     backoff_jitter=0.1,
+      ...     status_forcelist={500, 502, 503},
+      ... )
+      >>> adapter = HTTPAdapter(retry_config=config)
+
+    Or using keyword arguments directly::
+
+      >>> adapter = HTTPAdapter(
+      ...     max_retries=3,
+      ...     backoff_factor=0.5,
+      ...     status_forcelist=[500, 502, 503],
+      ... )
     """
 
     __attrs__ = [
@@ -181,11 +402,46 @@ class HTTPAdapter(BaseAdapter):
         pool_maxsize=DEFAULT_POOLSIZE,
         max_retries=DEFAULT_RETRIES,
         pool_block=DEFAULT_POOLBLOCK,
+        retry_config=None,
+        retry_on_connect=True,
+        retry_on_read=False,
+        retry_on_status=True,
+        status_forcelist=None,
+        allowed_methods=None,
+        backoff_factor=0.0,
+        backoff_max=120.0,
+        backoff_jitter=0.0,
+        respect_retry_after_header=True,
     ):
-        if max_retries == DEFAULT_RETRIES:
+        if retry_config is not None:
+            if isinstance(retry_config, RetryConfig):
+                self.max_retries = retry_config.to_urllib3_retry()
+            else:
+                self.max_retries = retry_config
+        elif isinstance(max_retries, Retry):
+            self.max_retries = max_retries
+        elif max_retries == DEFAULT_RETRIES:
             self.max_retries = Retry(0, read=False)
+        elif isinstance(max_retries, int):
+            if max_retries <= 0:
+                self.max_retries = Retry(0, read=False)
+            else:
+                retry_config = RetryConfig(
+                    max_retries=max_retries,
+                    retry_on_connect=retry_on_connect,
+                    retry_on_read=retry_on_read,
+                    retry_on_status=retry_on_status,
+                    status_forcelist=status_forcelist,
+                    allowed_methods=allowed_methods,
+                    backoff_factor=backoff_factor,
+                    backoff_max=backoff_max,
+                    backoff_jitter=backoff_jitter,
+                    respect_retry_after_header=respect_retry_after_header,
+                )
+                self.max_retries = retry_config.to_urllib3_retry()
         else:
             self.max_retries = Retry.from_int(max_retries)
+
         self.config = {}
         self.proxy_manager = {}
 
