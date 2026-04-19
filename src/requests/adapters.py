@@ -67,7 +67,26 @@ if typing.TYPE_CHECKING:
     from .models import PreparedRequest
 
 
-MAX_LOCKS = 1000
+class LockWrapper:
+    """
+    带引用计数的锁包装器。
+
+    用于解决"删除锁后创建新锁导致同 key 并发"的竞态问题。
+
+    引用计数规则：
+    - 线程获取锁时：ref_count + 1
+    - 线程释放锁时：ref_count - 1
+    - 只有当 ref_count == 0 时，才能从字典中删除此锁
+
+    这样可以确保：只要有线程在使用/等待这个锁，锁就不会被删除，
+    同 key 的所有线程必然使用同一个锁对象。
+    """
+
+    __slots__ = ("lock", "ref_count")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ref_count = 0
 
 
 class CacheEntry:
@@ -889,9 +908,11 @@ class CacheAdapter(BaseAdapter):
     4. 使用 SHA256(Method|NormalizedURL) 生成最终缓存键
 
     并发锁机制：
-    - 每个 cache_key 有独立的锁
+    - 每个 cache_key 有独立的锁（LockWrapper 包装）
     - 双重检查锁定：锁外快速检查 -> 竞争锁 -> 锁内再次检查
-    - 请求完成后立即清理锁：避免锁字典无界增长，同时保证"同 key 单飞"
+    - 引用计数：只要有线程在使用/等待锁，锁就不会被删除
+    - 请求完成后减少引用计数：只有 ref_count == 0 时才删除锁
+    - 彻底解决"删除锁后创建新锁导致同 key 并发"的竞态问题
 
     :param cache: 缓存层实现，默认使用 InMemoryCache
     :param ttl: 默认存活时间（秒），默认 300 秒
@@ -919,7 +940,7 @@ class CacheAdapter(BaseAdapter):
         self._cache_methods = set(m.upper() for m in cache_methods)
         self._adapter = adapter if adapter is not None else HTTPAdapter(**kwargs)
         
-        self._request_locks: Dict[str, threading.Lock] = {}
+        self._request_locks: Dict[str, LockWrapper] = {}
         self._locks_lock = threading.RLock()
         
         self._hits = 0
@@ -943,26 +964,40 @@ class CacheAdapter(BaseAdapter):
             parsed = parsed._replace(query=normalized_query)
         return urlunsplit(parsed)
 
-    def _get_or_create_lock(self, key: str) -> threading.Lock:
+    def _acquire_lock(self, key: str) -> LockWrapper:
         """
-        获取或创建请求锁。
+        获取锁并增加引用计数。
 
-        锁字典只包含"正在进行中"的 key，不会无界增长，
-        因为请求完成后会立即清理锁。
+        原子操作：获取锁字典的锁 -> 检查/创建 LockWrapper -> 增加 ref_count -> 释放锁字典的锁。
+
+        关键：只要有线程调用了 _acquire_lock，ref_count > 0，锁就不会被删除。
+        这保证了同 key 的所有线程都使用同一个锁对象。
+
+        :return: LockWrapper 对象（注意：调用者需要使用 lock_wrapper.lock 进行同步）
         """
         with self._locks_lock:
             if key not in self._request_locks:
-                self._request_locks[key] = threading.Lock()
-            return self._request_locks[key]
+                self._request_locks[key] = LockWrapper()
+            wrapper = self._request_locks[key]
+            wrapper.ref_count += 1
+            return wrapper
 
-    def _remove_lock(self, key: str) -> None:
+    def _release_lock(self, key: str) -> None:
         """
-        移除指定 key 的锁。
+        减少引用计数，如果计数为零则删除锁。
 
-        在请求完成后调用，避免锁字典无界增长。
+        原子操作：获取锁字典的锁 -> 减少 ref_count -> 如果 ref_count == 0 则删除 -> 释放锁字典的锁。
+
+        关键：只有当没有线程在使用/等待这个锁（ref_count == 0）时，才会删除锁。
+        这彻底解决了"删除锁后创建新锁导致同 key 并发"的竞态问题。
         """
         with self._locks_lock:
-            self._request_locks.pop(key, None)
+            if key not in self._request_locks:
+                return
+            wrapper = self._request_locks[key]
+            wrapper.ref_count -= 1
+            if wrapper.ref_count == 0:
+                del self._request_locks[key]
 
     def _generate_cache_key(self, request: "PreparedRequest") -> str:
         """
@@ -1019,9 +1054,9 @@ class CacheAdapter(BaseAdapter):
             self._record_hit()
             return cached_response
 
-        request_lock = self._get_or_create_lock(cache_key)
+        lock_wrapper = self._acquire_lock(cache_key)
         try:
-            with request_lock:
+            with lock_wrapper.lock:
                 cached_response = self._cache.get(cache_key)
                 if cached_response is not None:
                     self._record_hit()
@@ -1045,7 +1080,7 @@ class CacheAdapter(BaseAdapter):
 
                 return response
         finally:
-            self._remove_lock(cache_key)
+            self._release_lock(cache_key)
 
     def close(self):
         self._adapter.close()
