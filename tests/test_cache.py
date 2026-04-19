@@ -1,11 +1,9 @@
 import threading
 import time
-from collections import OrderedDict
 
 import pytest
 import requests
 from requests.adapters import (
-    MAX_LOCKS,
     BaseCache,
     CacheAdapter,
     CacheEntry,
@@ -43,6 +41,23 @@ class TestBaseCacheInterface:
         cache = InMemoryCache()
         assert isinstance(cache, BaseCache)
 
+    def test_base_cache_stats_is_optional(self):
+        class MinimalCache(BaseCache):
+            def get(self, key):
+                return None
+
+            def set(self, key, response, ttl=None):
+                pass
+
+            def delete(self, key):
+                return False
+
+            def clear(self):
+                pass
+
+        cache = MinimalCache()
+        assert cache.stats() == {}
+
 
 class TestInMemoryCache:
     @pytest.fixture
@@ -69,17 +84,6 @@ class TestInMemoryCache:
         cached = cache.get("nonexistent")
         assert cached is None
 
-    def test_get_quietly_does_not_record_stats(self, cache, sample_response):
-        cache.set("key1", sample_response)
-        stats_before = cache.stats()
-        assert stats_before["hits"] == 0
-        
-        cached = cache.get_quietly("key1")
-        assert cached is not None
-        
-        stats_after = cache.stats()
-        assert stats_after["hits"] == 0
-
     def test_delete(self, cache, sample_response):
         cache.set("key1", sample_response)
         assert cache.delete("key1") is True
@@ -97,42 +101,6 @@ class TestInMemoryCache:
         
         stats_after = cache.stats()
         assert stats_after["size"] == 0
-        assert stats_after["hits"] == 0
-        assert stats_after["misses"] == 0
-        assert stats_after["sets"] == 0
-        assert stats_after["deletes"] == 0
-
-    def test_stats(self, cache, sample_response):
-        cache.set("key1", sample_response)
-        cache.get("key1")
-        cache.get("key1")
-        cache.get("nonexistent")
-        
-        stats = cache.stats()
-        assert stats["hits"] == 2
-        assert stats["misses"] == 1
-        assert stats["sets"] == 1
-        assert stats["size"] == 1
-
-    def test_record_hit(self, cache):
-        stats_before = cache.stats()
-        assert stats_before["hits"] == 0
-        
-        cache.record_hit()
-        cache.record_hit()
-        
-        stats_after = cache.stats()
-        assert stats_after["hits"] == 2
-
-    def test_record_miss(self, cache):
-        stats_before = cache.stats()
-        assert stats_before["misses"] == 0
-        
-        cache.record_miss()
-        cache.record_miss()
-        
-        stats_after = cache.stats()
-        assert stats_after["misses"] == 2
 
     def test_ttl_expiration(self, cache, sample_response):
         cache.set("key1", sample_response, ttl=0.1)
@@ -160,6 +128,12 @@ class TestInMemoryCache:
         cached._content = b"modified"
         cached2 = cache.get("key1")
         assert cached2._content == b"test content"
+
+    def test_stats_returns_size_and_maxsize(self, cache, sample_response):
+        cache.set("key1", sample_response)
+        stats = cache.stats()
+        assert stats["size"] == 1
+        assert stats["maxsize"] == 10
 
 
 class TestCacheAdapter:
@@ -248,37 +222,62 @@ class TestCacheAdapter:
         
         adapter.send(req)
         
-        stats_before = cache.stats()
-        assert stats_before["size"] == 1
+        assert len(adapter._request_locks) == 0
+        
+        stats_before = adapter.stats()
+        assert stats_before["sets"] == 1
         
         adapter.invalidate_url(url)
         
-        stats_after = cache.stats()
-        assert stats_after["size"] == 0
+        stats_after = adapter.stats()
         assert stats_after["deletes"] == 1
 
     def test_invalidate_all(self, adapter, cache, sample_response):
         cache.set("key1", sample_response)
         cache.set("key2", sample_response)
         
+        adapter._record_set()
+        adapter._record_set()
+        
         assert cache.stats()["size"] == 2
+        assert adapter.stats()["sets"] == 2
         
         adapter.invalidate_all()
         
         assert cache.stats()["size"] == 0
+        assert adapter.stats()["sets"] == 0
 
-    def test_stats_delegation(self, adapter, cache, sample_response):
-        cache.set("key1", sample_response)
-        cache.get("key1")
+    def test_stats_delegation(self, adapter, sample_response):
+        def mock_send(request, **kwargs):
+            return sample_response
         
-        adapter_stats = adapter.stats()
-        cache_stats = cache.stats()
+        adapter._adapter.send = mock_send
         
-        assert adapter_stats["hits"] == cache_stats["hits"]
-        assert adapter_stats["sets"] == cache_stats["sets"]
+        req = requests.Request(method="GET", url="http://test.com/").prepare()
+        
+        adapter.send(req)
+        adapter.send(req)
+        
+        stats = adapter.stats()
+        assert stats["hits"] == 1
+        assert stats["misses"] == 1
+        assert stats["sets"] == 1
 
     def test_cache_property(self, adapter, cache):
         assert adapter.cache is cache
+
+    def test_locks_removed_after_request(self, adapter, sample_response):
+        def mock_send(request, **kwargs):
+            time.sleep(0.01)
+            return sample_response
+        
+        adapter._adapter.send = mock_send
+        
+        req = requests.Request(method="GET", url="http://test.com/").prepare()
+        
+        adapter.send(req)
+        
+        assert len(adapter._request_locks) == 0
 
 
 class TestConcurrentRequestLocking:
@@ -337,9 +336,11 @@ class TestConcurrentRequestLocking:
             assert result is not None
             assert result.status_code == 200
 
-        stats = adapter.cache.stats()
+        stats = adapter.stats()
         assert stats["hits"] == num_threads - 1
         assert stats["misses"] == 1
+
+        assert len(adapter._request_locks) == 0
 
     def test_concurrent_different_keys_multiple_requests(self, adapter, sample_response):
         request_count = [0]
@@ -375,25 +376,191 @@ class TestConcurrentRequestLocking:
 
         assert request_count[0] == num_threads
 
-        stats = adapter.cache.stats()
+        stats = adapter.stats()
         assert stats["hits"] == 0
         assert stats["misses"] == num_threads
 
-    def test_lock_dict_lru_eviction(self):
-        adapter = CacheAdapter(ttl=300)
+        assert len(adapter._request_locks) == 0
+
+
+class TestHighCardinalityConcurrency:
+    """
+    高基数并发场景测试：
+    - 模拟大量不同 key 的请求
+    - 验证同 key 仍只触发一次真实请求
+    - 验证锁不会无界增长（请求完成后清理锁）
+    """
+
+    @pytest.fixture
+    def adapter(self):
+        return CacheAdapter(ttl=300)
+
+    @pytest.fixture
+    def sample_response(self):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"response"
+        response._content_consumed = True
+        return response
+
+    def test_high_cardinality_same_key_still_single_request(self, adapter, sample_response):
+        """
+        高基数场景下，同 key 仍只触发一次真实请求。
         
-        for i in range(MAX_LOCKS + 10):
-            key = f"key_{i}"
-            adapter._get_or_create_lock(key)
+        场景：
+        - 有 100 个不同的 key（高基数）
+        - 每个 key 有 10 个并发请求
+        - 验证每个 key 只触发一次真实请求
+        """
+        request_counts = {}
+        count_lock = threading.Lock()
+
+        def mock_send(request, **kwargs):
+            key = request.url
+            with count_lock:
+                if key not in request_counts:
+                    request_counts[key] = 0
+                request_counts[key] += 1
+            time.sleep(0.02)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        num_unique_keys = 50
+        requests_per_key = 10
+        total_threads = num_unique_keys * requests_per_key
         
-        assert len(adapter._request_locks) <= MAX_LOCKS
+        results = [None] * total_threads
+
+        def make_request(thread_idx):
+            key_idx = thread_idx % num_unique_keys
+            req = requests.Request(
+                method="GET", url=f"http://test.com/api?key={key_idx}"
+            ).prepare()
+            results[thread_idx] = adapter.send(req)
+
+        threads = []
+        for i in range(total_threads):
+            t = threading.Thread(target=make_request, args=(i,))
+            threads.append(t)
+
+        for t in threads:
+            t.start()
+
+        for t in threads:
+            t.join()
+
+        assert len(request_counts) == num_unique_keys
+        for key, count in request_counts.items():
+            assert count == 1, f"Key {key} was requested {count} times, expected 1"
+
+        stats = adapter.stats()
+        expected_hits = total_threads - num_unique_keys
+        assert stats["hits"] == expected_hits
+        assert stats["misses"] == num_unique_keys
+        assert stats["sets"] == num_unique_keys
+
+        assert len(adapter._request_locks) == 0
+
+    def test_locks_cleaned_up_after_high_cardinality_requests(self, adapter, sample_response):
+        """
+        验证高基数请求后锁被正确清理，不会无界增长。
+        """
+        def mock_send(request, **kwargs):
+            time.sleep(0.01)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        num_keys = 200
+
+        def make_request(key_idx):
+            req = requests.Request(
+                method="GET", url=f"http://test.com/api?key={key_idx}"
+            ).prepare()
+            adapter.send(req)
+
+        threads = []
+        for i in range(num_keys):
+            t = threading.Thread(target=make_request, args=(i,))
+            threads.append(t)
+
+        for t in threads:
+            t.start()
+
+        for t in threads:
+            t.join()
+
+        assert len(adapter._request_locks) == 0
+
+    def test_concurrent_requests_to_same_key_while_others_in_flight(self, adapter, sample_response):
+        """
+        验证：当其他 key 的请求正在进行时，同 key 的新请求仍只触发一次。
         
-        for i in range(MAX_LOCKS + 10):
-            key = f"key_{i}"
-            if key in adapter._request_locks:
-                adapter._request_locks.move_to_end(key)
+        场景：
+        - 线程 A 开始请求 key_0（慢请求）
+        - 线程 B 开始请求 key_1（慢请求）
+        - 线程 C、D、E 请求 key_0
+        - 验证 key_0 只触发一次真实请求
+        """
+        request_counts = {}
+        count_lock = threading.Lock()
+        start_event = threading.Event()
+
+        def mock_send(request, **kwargs):
+            key = request.url
+            start_event.wait(timeout=2)
+            with count_lock:
+                if key not in request_counts:
+                    request_counts[key] = 0
+                request_counts[key] += 1
+            time.sleep(0.05)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        results = []
         
-        assert len(adapter._request_locks) <= MAX_LOCKS
+        def make_request(key, result_list):
+            req = requests.Request(
+                method="GET", url=f"http://test.com/api?key={key}"
+            ).prepare()
+            result_list.append(adapter.send(req))
+
+        key0_results = []
+        key1_results = []
+
+        t_key0_1 = threading.Thread(target=make_request, args=("key0", key0_results))
+        t_key1_1 = threading.Thread(target=make_request, args=("key1", key1_results))
+        
+        t_key0_1.start()
+        t_key1_1.start()
+        
+        time.sleep(0.01)
+        
+        t_key0_2 = threading.Thread(target=make_request, args=("key0", key0_results))
+        t_key0_3 = threading.Thread(target=make_request, args=("key0", key0_results))
+        t_key0_4 = threading.Thread(target=make_request, args=("key0", key0_results))
+        
+        start_event.set()
+        
+        t_key0_2.start()
+        t_key0_3.start()
+        t_key0_4.start()
+        
+        t_key0_1.join()
+        t_key1_1.join()
+        t_key0_2.join()
+        t_key0_3.join()
+        t_key0_4.join()
+
+        assert request_counts.get("http://test.com/api?key=key0", 0) == 1
+        assert request_counts.get("http://test.com/api?key=key1", 0) == 1
+
+        assert len(key0_results) == 4
+        assert len(key1_results) == 1
+
+        assert len(adapter._request_locks) == 0
 
 
 class TestIntegrationWithSession:
