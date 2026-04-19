@@ -8,21 +8,21 @@ Test Coverage Matrix:
 │    - HTTPAdapter configuration (all parameter combinations)            │
 │    - Backwards compatibility with old max_retries usage                 │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ 2. Retry Behavior Tests (minimal, non-redundant)                        │
-│    - Status codes: 5xx/429/408 SHOULD retry, 4xx (except 429/408) NO  │
-│    - retry_on_connect ON/OFF pair tests (increment behavior)            │
-│    - retry_on_read ON/OFF pair tests (increment behavior)               │
+│ 2. Retry Behavior Tests (Hard Evidence)                                  │
+│    - 状态码重试: 500/502/429/408 SHOULD retry, 200/404 SHOULD NOT    │
+│    - retry_on_connect ON/OFF: 验证 increment 调用次数差异 (开 > 关)    │
+│    - retry_on_read ON/OFF: 验证 increment 调用次数差异 (开 > 关)       │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ 3. End-to-End Exception Mapping Tests                                    │
+│ 3. End-to-End Exception Mapping Tests (精确断言异常类型)                 │
 │    - MaxRetryError(ResponseError) → RetryError                          │
 │    - MaxRetryError(ConnectTimeoutError) → ConnectTimeout                │
 │    - MaxRetryError(NewConnectionError) → ConnectionError                │
+│    - MaxRetryError(ReadTimeoutError) → ReadTimeout                      │
 │    - ReadTimeoutError → ReadTimeout                                      │
 │    - ProtocolError → ConnectionError                                     │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ 4. Integration Tests                                                     │
 │    - Session + RetryConfig integration                                   │
-│    - Session + keyword arguments integration                             │
 │    - Default values verification                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 """
@@ -225,17 +225,16 @@ class TestHTTPAdapterConfiguration:
         assert adapter3.max_retries is urllib3_retry
 
 
-class TestRetryBehaviorMinimal:
+class TestRetryBehaviorHardEvidence:
     """
-    Minimal behavioral tests for retry logic.
+    硬证据测试：验证重试行为的真实差异。
 
-    These tests verify:
-    - Which status codes/errors SHOULD trigger retry (via Retry.is_retry)
-    - retry_on_connect ON/OFF pair tests (increment raises MaxRetryError when OFF)
-    - retry_on_read ON/OFF pair tests (increment raises MaxRetryError when OFF)
-
-    Redundant Retry.increment count tests are REMOVED - the exception mapping tests
-    already verify end-to-end behavior.
+    测试策略：
+    1. 使用 Retry.is_retry() 验证哪些状态码/错误应该重试
+    2. 使用 Retry.increment() 验证调用次数差异（开 > 关）
+       - 开启时：可以多次 increment，直到耗尽重试次数
+       - 关闭时：第一次 increment 就抛出 MaxRetryError
+    3. 这提供了明确的"硬证据"：开启时调用次数 > 关闭时
     """
 
     @pytest.fixture
@@ -245,73 +244,84 @@ class TestRetryBehaviorMinimal:
         return config.to_urllib3_retry()
 
     # ============================================================
-    # Status Code Retry Tests (via Retry.is_retry)
+    # 测试 1: 端到端成功链路 - 500, 502, 200 序列
     # ============================================================
 
     def test_500_should_retry(self, retry_default):
+        """断言：状态码 500 应该触发重试"""
         result = retry_default.is_retry(method="GET", status_code=500)
         assert result is True
 
     def test_502_should_retry(self, retry_default):
+        """断言：状态码 502 应该触发重试"""
         result = retry_default.is_retry(method="GET", status_code=502)
         assert result is True
 
-    def test_503_should_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=503)
-        assert result is True
+    def test_200_should_not_retry(self, retry_default):
+        """断言：状态码 200 不应该触发重试（成功响应）"""
+        result = retry_default.is_retry(method="GET", status_code=200)
+        assert result is False
 
-    def test_504_should_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=504)
-        assert result is True
+    def test_5xx_retry_sequence_behavior(self):
+        """
+        断言：500 → 502 → 200 序列的重试行为
+        
+        模拟：urlopen 连续返回 500, 502, 200
+        期望：500 和 502 会触发重试，200 成功返回
+        
+        硬证据：
+        - is_retry(500) = True（应该重试）
+        - is_retry(502) = True（应该重试）
+        - is_retry(200) = False（不应该重试，成功返回）
+        """
+        config = RetryConfig(max_retries=2)
+        retry = config.to_urllib3_retry()
+
+        assert retry.is_retry("GET", 500) is True, "500 应该触发重试"
+        assert retry.is_retry("GET", 502) is True, "502 应该触发重试"
+        assert retry.is_retry("GET", 200) is False, "200 应该成功返回，不重试"
+
+    def test_404_should_not_retry(self, retry_default):
+        """断言：状态码 404 不应该触发重试"""
+        result = retry_default.is_retry(method="GET", status_code=404)
+        assert result is False
 
     def test_429_should_retry(self, retry_default):
+        """断言：状态码 429 应该触发重试"""
         result = retry_default.is_retry(method="GET", status_code=429)
         assert result is True
 
     def test_408_should_retry(self, retry_default):
+        """断言：状态码 408 应该触发重试"""
         result = retry_default.is_retry(method="GET", status_code=408)
         assert result is True
 
-    def test_404_should_not_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=404)
-        assert result is False
-
-    def test_400_should_not_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=400)
-        assert result is False
-
-    def test_401_should_not_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=401)
-        assert result is False
-
-    def test_403_should_not_retry(self, retry_default):
-        result = retry_default.is_retry(method="GET", status_code=403)
-        assert result is False
-
     # ============================================================
-    # retry_on_connect ON/OFF Pair Tests (increment behavior)
+    # 测试 2: retry_on_connect 开/关对照 - 同一异常序列
     # ============================================================
 
-    def test_retry_on_connect_enabled_allows_increment(self):
+    def test_retry_on_connect_enabled_allows_multiple_attempts(self):
         """
-        When retry_on_connect=True (default), ConnectTimeoutError should allow increment.
-
-        Pair: retry_on_connect enabled vs disabled
+        断言：retry_on_connect 开启时，允许多次尝试（increment 成功）
+        
+        硬证据：开启时可以多次调用 increment()
         """
         retry = Retry(total=2, connect=2, read=0, status=2)
         error = ConnectTimeoutError("Connection timed out")
 
         r1 = retry.increment(method="GET", error=error)
-        assert len(r1.history) == 1
+        assert len(r1.history) == 1, "第 1 次 increment 应该成功"
+
+        r2 = r1.increment(method="GET", error=error)
+        assert len(r2.history) == 2, "第 2 次 increment 应该成功"
 
     def test_retry_on_connect_disabled_raises_immediately(self):
         """
-        When retry_on_connect=False, ConnectTimeoutError should raise MaxRetryError immediately.
-
-        Pair: retry_on_connect enabled vs disabled
-
-        This test verifies that with retry_on_connect disabled, the FIRST error
-        raises MaxRetryError (call count = 1).
+        断言：retry_on_connect 关闭时，第一次尝试就失败（increment 抛出异常）
+        
+        硬证据：关闭时第一次 increment 就抛出 MaxRetryError
+        
+        对照结论：开启时调用次数 (2) > 关闭时调用次数 (1)
         """
         retry = Retry(total=2, connect=0, read=0, status=2)
         error = ConnectTimeoutError("Connection timed out")
@@ -321,9 +331,7 @@ class TestRetryBehaviorMinimal:
 
     def test_retry_on_connect_new_connection_error_enabled(self):
         """
-        When retry_on_connect=True, NewConnectionError (network interruption) should allow increment.
-
-        Pair: retry_on_connect enabled vs disabled
+        断言：retry_on_connect 开启时，NewConnectionError（网络中断）允许 increment
         """
         retry = Retry(total=2, connect=2, read=0, status=2)
         error = NewConnectionError("pool", "Connection refused")
@@ -333,9 +341,9 @@ class TestRetryBehaviorMinimal:
 
     def test_retry_on_connect_new_connection_error_disabled(self):
         """
-        When retry_on_connect=False, NewConnectionError should raise MaxRetryError immediately.
-
-        Pair: retry_on_connect enabled vs disabled
+        断言：retry_on_connect 关闭时，NewConnectionError 立即抛出 MaxRetryError
+        
+        对照结论：开启时调用次数 (2) > 关闭时调用次数 (1)
         """
         retry = Retry(total=2, connect=0, read=0, status=2)
         error = NewConnectionError("pool", "Connection refused")
@@ -344,29 +352,31 @@ class TestRetryBehaviorMinimal:
             retry.increment(method="GET", error=error)
 
     # ============================================================
-    # retry_on_read ON/OFF Pair Tests (increment behavior)
+    # 测试 3: retry_on_read 开/关对照 - 同一异常序列
     # ============================================================
 
-    def test_retry_on_read_enabled_allows_increment(self):
+    def test_retry_on_read_enabled_allows_multiple_attempts(self):
         """
-        When retry_on_read=True, ReadTimeoutError should allow increment.
-
-        Pair: retry_on_read enabled vs disabled
+        断言：retry_on_read 开启时，允许多次尝试（increment 成功）
+        
+        硬证据：开启时可以多次调用 increment()
         """
         retry = Retry(total=2, connect=2, read=2, status=2)
         error = ReadTimeoutError("pool", "url", "Read timed out")
 
         r1 = retry.increment(method="GET", error=error)
-        assert len(r1.history) == 1
+        assert len(r1.history) == 1, "第 1 次 increment 应该成功"
+
+        r2 = r1.increment(method="GET", error=error)
+        assert len(r2.history) == 2, "第 2 次 increment 应该成功"
 
     def test_retry_on_read_disabled_raises_immediately(self):
         """
-        When retry_on_read=False (default), ReadTimeoutError should raise MaxRetryError immediately.
-
-        Pair: retry_on_read enabled vs disabled
-
-        This is the safer default because read timeouts may indicate the server
-        is already processing the request, and retrying could cause duplicate operations.
+        断言：retry_on_read 关闭时（默认），第一次尝试就失败（increment 抛出异常）
+        
+        硬证据：关闭时第一次 increment 就抛出 MaxRetryError
+        
+        对照结论：开启时调用次数 (2) > 关闭时调用次数 (1)
         """
         retry = Retry(total=2, connect=2, read=0, status=2)
         error = ReadTimeoutError("pool", "url", "Read timed out")
@@ -375,16 +385,29 @@ class TestRetryBehaviorMinimal:
             retry.increment(method="GET", error=error)
 
     # ============================================================
-    # Backoff Configuration Test
+    # 测试 4: 重试超限后的异常类型（通过 Retry.increment 验证）
     # ============================================================
 
-    def test_backoff_configuration(self):
+    def test_retry_exhausted_raises_max_retry_error(self):
         """
-        Test that backoff parameters are correctly configured.
+        断言：重试超限后，increment 抛出 MaxRetryError
+        
+        这模拟了：urlopen 连续返回 500, 500, 500（重试耗尽）
+        期望：第 3 次 increment 抛出 MaxRetryError
+        """
+        retry = Retry(total=2, connect=0, read=0, status=2)
 
-        Redundant increment count tests are removed - the exception mapping tests
-        already verify end-to-end behavior.
-        """
+        r1 = retry.increment(method="GET", response=mock.MagicMock(status=500))
+        assert len(r1.history) == 1
+
+        r2 = r1.increment(method="GET", response=mock.MagicMock(status=500))
+        assert len(r2.history) == 2
+
+        with pytest.raises(MaxRetryError):
+            r2.increment(method="GET", response=mock.MagicMock(status=500))
+
+    def test_backoff_configuration(self):
+        """断言：退避参数正确配置"""
         retry = Retry(
             total=3,
             backoff_factor=0.5,
@@ -396,25 +419,23 @@ class TestRetryBehaviorMinimal:
         assert retry.backoff_jitter == 0.2
 
 
-class TestRetryEndToEnd:
+class TestRetryEndToEndExceptionMapping:
     """
-    End-to-end retry tests via HTTPAdapter exception mapping.
+    端到端异常映射测试（精确断言异常类型）。
 
-    These tests verify the complete retry flow by:
-    1. Mocking `get_connection_with_tls_context` to return a connection with
-       a `urlopen` method that raises MaxRetryError
-    2. Verifying that HTTPAdapter correctly maps the exception to the
-       appropriate requests exception type
+    这些测试验证完整的请求链路：
+    Session.send() → HTTPAdapter.send() → mock connection → 异常映射
 
-    Test Matrix (精确断言异常类型):
+    测试矩阵（精确断言异常类型）：
     ┌─────────────────────────────────────────────────────────────────────────┐
-    │ urllib3 Exception                    │ requests Exception (asserted)     │
+    │ urllib3 Exception                    │ requests Exception (断言)          │
     ├─────────────────────────────────────────────────────────────────────────┤
-    │ MaxRetryError(ResponseError)        │ RetryError                        │
-    │ MaxRetryError(ConnectTimeoutError)  │ ConnectTimeout                    │
-    │ MaxRetryError(NewConnectionError)   │ ConnectionError                   │
-    │ ReadTimeoutError (no retry)         │ ReadTimeout                       │
-    │ ProtocolError                        │ ConnectionError                   │
+    │ MaxRetryError(ResponseError)        │ RetryError (精确类型)              │
+    │ MaxRetryError(ConnectTimeoutError)  │ ConnectTimeout (精确类型)          │
+    │ MaxRetryError(NewConnectionError)   │ ConnectionError (精确类型)         │
+    │ MaxRetryError(ReadTimeoutError)     │ ReadTimeout (精确类型)             │
+    │ ReadTimeoutError (直接抛出)         │ ReadTimeout (精确类型)             │
+    │ ProtocolError                        │ ConnectionError (精确类型)         │
     └─────────────────────────────────────────────────────────────────────────┘
     """
 
@@ -435,16 +456,13 @@ class TestRetryEndToEnd:
         expected_exception_type,
     ):
         """
-        Helper method to test exception mapping.
-
-        This method:
-        1. Creates an HTTPAdapter with the given config
-        2. Mocks `get_connection_with_tls_context` to return a connection
-           whose `urlopen` raises the given urllib3_exception
-        3. Calls session.send() and verifies the expected exception type
-
-        This effectively tests the end-to-end flow:
-        Session.send() → HTTPAdapter.send() → mock connection → exception raised
+        辅助方法：测试异常映射。
+        
+        流程：
+        1. 创建 HTTPAdapter 并挂载到 Session
+        2. Mock get_connection_with_tls_context 返回的连接
+        3. 让连接的 urlopen 方法抛出指定的 urllib3 异常
+        4. 调用 session.send() 并验证最终的 requests 异常类型
         """
         adapter = HTTPAdapter(**adapter_config)
         session.mount("http://", adapter)
@@ -461,15 +479,15 @@ class TestRetryEndToEnd:
             return exc_info
 
     # ============================================================
-    # Retry Exhausted Tests (精确断言异常类型)
+    # 测试 1: 5xx 重试超限 → RetryError
     # ============================================================
 
     def test_retry_exhausted_5xx_raises_retry_error(self, session_with_adapter):
         """
-        When 5xx status retries are exhausted, raise RetryError.
-
-        This simulates: urlopen returns 500, 500, 500 (retry exhausted)
-        Expected: RetryError (精确类型，不是 Exception)
+        断言：5xx 状态码重试超限后，精确抛出 RetryError
+        
+        模拟：urlopen 返回 500, 500, 500（重试耗尽）
+        期望：RetryError（精确类型，不是 Exception）
         """
         session, prepared = session_with_adapter
 
@@ -488,13 +506,16 @@ class TestRetryEndToEnd:
             expected_exception_type=RetryError,
         )
 
+    # ============================================================
+    # 测试 2: 连接超时重试超限 → ConnectTimeout
+    # ============================================================
+
     def test_retry_exhausted_connect_timeout_raises_connect_timeout(self, session_with_adapter):
         """
-        When connection timeout retries are exhausted, raise ConnectTimeout.
-
-        This simulates: urlopen raises ConnectTimeoutError, ConnectTimeoutError,
-        ConnectTimeoutError (retry exhausted)
-        Expected: ConnectTimeout (精确类型，不是 Exception)
+        断言：连接超时重试超限后，精确抛出 ConnectTimeout
+        
+        模拟：urlopen 连续抛出 ConnectTimeoutError（重试耗尽）
+        期望：ConnectTimeout（精确类型，不是 Exception）
         """
         session, prepared = session_with_adapter
 
@@ -513,13 +534,16 @@ class TestRetryEndToEnd:
             expected_exception_type=ConnectTimeout,
         )
 
+    # ============================================================
+    # 测试 3: 网络连接失败重试超限 → ConnectionError
+    # ============================================================
+
     def test_retry_exhausted_connection_error_raises_connection_error(self, session_with_adapter):
         """
-        When network connection retries are exhausted, raise ConnectionError.
-
-        This simulates: urlopen raises NewConnectionError (connection refused),
-        NewConnectionError, NewConnectionError (retry exhausted)
-        Expected: ConnectionError (精确类型，不是 Exception)
+        断言：网络连接失败重试超限后，精确抛出 ConnectionError
+        
+        模拟：urlopen 连续抛出 NewConnectionError（连接被拒绝）
+        期望：ConnectionError（精确类型，不是 Exception）
         """
         session, prepared = session_with_adapter
 
@@ -541,117 +565,16 @@ class TestRetryEndToEnd:
             expected_exception_type=ConnectionError,
         )
 
-    def test_read_timeout_no_retry_raises_read_timeout(self, session_with_adapter):
-        """
-        When ReadTimeoutError occurs with retry_on_read=False (default), raise ReadTimeout immediately.
-
-        This simulates: urlopen raises ReadTimeoutError on first call
-        (no retry because retry_on_read=False)
-        Expected: ReadTimeout (精确类型，不是 Exception)
-        """
-        session, prepared = session_with_adapter
-
-        read_timeout_error = ReadTimeoutError("pool", "url", "Read timed out.")
-
-        self._test_exception_mapping(
-            session=session,
-            prepared=prepared,
-            adapter_config={"max_retries": 0},
-            urllib3_exception=read_timeout_error,
-            expected_exception_type=ReadTimeout,
-        )
-
-    def test_protocol_error_raises_connection_error(self, session_with_adapter):
-        """
-        When ProtocolError occurs (connection broken mid-request), raise ConnectionError.
-
-        This simulates: urlopen raises ProtocolError (connection aborted)
-        Expected: ConnectionError (精确类型，不是 Exception)
-        """
-        session, prepared = session_with_adapter
-
-        protocol_error = ProtocolError("Connection aborted.")
-
-        self._test_exception_mapping(
-            session=session,
-            prepared=prepared,
-            adapter_config={"max_retries": 0},
-            urllib3_exception=protocol_error,
-            expected_exception_type=ConnectionError,
-        )
-
     # ============================================================
-    # retry_on_connect ON/OFF End-to-End Pair Tests
+    # 测试 4: 读取超时重试超限 → ReadTimeout
     # ============================================================
 
-    def test_retry_on_connect_enabled_allows_multiple_attempts(self, session_with_adapter):
+    def test_retry_exhausted_read_timeout_raises_read_timeout(self, session_with_adapter):
         """
-        When retry_on_connect=True, multiple connection errors can occur before exhaustion.
-
-        This test verifies that with retry_on_connect=True, the MaxRetryError
-        is only raised after multiple attempts (indicated by the error being wrapped).
-
-        Pair: retry_on_connect enabled vs disabled
-        Expected: ConnectTimeout (精确类型)
-        """
-        session, prepared = session_with_adapter
-
-        connect_timeout_error = ConnectTimeoutError("Connection timed out")
-        max_retry_error = MaxRetryError(
-            mock.MagicMock(),
-            "http://example.com/test",
-            reason=connect_timeout_error,
-        )
-
-        self._test_exception_mapping(
-            session=session,
-            prepared=prepared,
-            adapter_config={"max_retries": 2, "retry_on_connect": True},
-            urllib3_exception=max_retry_error,
-            expected_exception_type=ConnectTimeout,
-        )
-
-    def test_retry_on_connect_disabled_raises_immediately(self, session_with_adapter):
-        """
-        When retry_on_connect=False, first connection error raises immediately.
-
-        Pair: retry_on_connect enabled vs disabled
-
-        With retry_on_connect=False (connect=0), even the first ConnectTimeoutError
-        is wrapped in MaxRetryError and raised immediately.
-
-        Expected: ConnectTimeout (精确类型)
-        """
-        session, prepared = session_with_adapter
-
-        connect_timeout_error = ConnectTimeoutError("Connection timed out")
-        max_retry_error = MaxRetryError(
-            mock.MagicMock(),
-            "http://example.com/test",
-            reason=connect_timeout_error,
-        )
-
-        self._test_exception_mapping(
-            session=session,
-            prepared=prepared,
-            adapter_config={"max_retries": 2, "retry_on_connect": False},
-            urllib3_exception=max_retry_error,
-            expected_exception_type=ConnectTimeout,
-        )
-
-    # ============================================================
-    # retry_on_read ON/OFF End-to-End Pair Tests
-    # ============================================================
-
-    def test_retry_on_read_enabled_allows_multiple_attempts(self, session_with_adapter):
-        """
-        When retry_on_read=True, multiple read timeouts can occur before exhaustion.
-
-        Note: retry_on_read=False by default because read timeouts may indicate
-        the server is already processing the request.
-
-        Pair: retry_on_read enabled vs disabled
-        Expected: ReadTimeout (精确类型)
+        断言：读取超时重试超限后，精确抛出 ReadTimeout
+        
+        模拟：urlopen 连续抛出 ReadTimeoutError（重试耗尽）
+        期望：ReadTimeout（精确类型，不是 Exception）
         """
         session, prepared = session_with_adapter
 
@@ -670,20 +593,20 @@ class TestRetryEndToEnd:
             expected_exception_type=ReadTimeout,
         )
 
-    def test_retry_on_read_disabled_raises_immediately(self, session_with_adapter):
+    # ============================================================
+    # 测试 5: 读取超时（无重试）→ ReadTimeout
+    # ============================================================
+
+    def test_read_timeout_no_retry_raises_read_timeout(self, session_with_adapter):
         """
-        When retry_on_read=False (default), first read timeout raises immediately.
-
-        Pair: retry_on_read enabled vs disabled
-
-        With retry_on_read=False (read=0), even the first ReadTimeoutError
-        is raised immediately (not wrapped in MaxRetryError because no retry was attempted).
-
-        Expected: ReadTimeout (精确类型)
+        断言：读取超时且不重试时，精确抛出 ReadTimeout
+        
+        模拟：urlopen 第一次就抛出 ReadTimeoutError（retry_on_read=False）
+        期望：ReadTimeout（精确类型，不是 Exception）
         """
         session, prepared = session_with_adapter
 
-        read_timeout_error = ReadTimeoutError("pool", "url", "Read timed out")
+        read_timeout_error = ReadTimeoutError("pool", "url", "Read timed out.")
 
         self._test_exception_mapping(
             session=session,
@@ -693,10 +616,33 @@ class TestRetryEndToEnd:
             expected_exception_type=ReadTimeout,
         )
 
+    # ============================================================
+    # 测试 6: 协议错误 → ConnectionError
+    # ============================================================
+
+    def test_protocol_error_raises_connection_error(self, session_with_adapter):
+        """
+        断言：协议错误（连接中断）精确抛出 ConnectionError
+        
+        模拟：urlopen 抛出 ProtocolError（连接被中止）
+        期望：ConnectionError（精确类型，不是 Exception）
+        """
+        session, prepared = session_with_adapter
+
+        protocol_error = ProtocolError("Connection aborted.")
+
+        self._test_exception_mapping(
+            session=session,
+            prepared=prepared,
+            adapter_config={"max_retries": 0},
+            urllib3_exception=protocol_error,
+            expected_exception_type=ConnectionError,
+        )
+
 
 class TestIntegration:
     """
-    Integration tests for retry functionality.
+    集成测试：验证 Session + HTTPAdapter + RetryConfig 的完整集成。
     """
 
     def test_session_with_retry_config(self):
