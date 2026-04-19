@@ -8,7 +8,6 @@ and maintain connections.
 
 import hashlib
 import os.path
-import pickle
 import socket  # noqa: F401
 import threading
 import time
@@ -16,7 +15,8 @@ import typing
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from urllib3.exceptions import ClosedPoolError, ConnectTimeoutError
 from urllib3.exceptions import HTTPError as _HTTPError
@@ -37,7 +37,7 @@ from urllib3.util.retry import Retry
 
 from .auth import _basic_auth_str
 from .compat import basestring, urlparse
-from .cookies import extract_cookies_to_jar
+from .cookies import RequestsCookieJar, extract_cookies_to_jar
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
@@ -67,6 +67,9 @@ if typing.TYPE_CHECKING:
     from .models import PreparedRequest
 
 
+MAX_LOCKS = 1000
+
+
 class CacheEntry:
     __slots__ = ("response", "expires_at", "created_at")
 
@@ -83,28 +86,93 @@ class CacheEntry:
 
 
 class BaseCache(ABC):
+    """
+    缓存层抽象基类。
+
+    所有自定义缓存实现都必须继承此类并实现所有抽象方法。
+    """
+
     @abstractmethod
     def get(self, key: str) -> Optional[Response]:
+        """
+        获取缓存的响应（自动更新统计信息）。
+
+        :param key: 缓存键
+        :return: 缓存的 Response 对象，如果不存在或已过期则返回 None
+        """
+        pass
+
+    @abstractmethod
+    def get_quietly(self, key: str) -> Optional[Response]:
+        """
+        获取缓存的响应（不更新统计信息）。
+
+        用于双重检查锁定等场景，配合 record_hit/record_miss 使用。
+
+        :param key: 缓存键
+        :return: 缓存的 Response 对象，如果不存在或已过期则返回 None
+        """
         pass
 
     @abstractmethod
     def set(self, key: str, response: Response, ttl: Optional[float] = None) -> None:
+        """
+        设置缓存。
+
+        :param key: 缓存键
+        :param response: 要缓存的 Response 对象
+        :param ttl: 存活时间（秒），None 表示永不过期
+        """
         pass
 
     @abstractmethod
     def delete(self, key: str) -> bool:
+        """
+        删除指定缓存。
+
+        :param key: 缓存键
+        :return: 如果缓存存在并被删除返回 True，否则返回 False
+        """
         pass
 
     @abstractmethod
     def clear(self) -> None:
+        """清空所有缓存。"""
         pass
 
     @abstractmethod
     def stats(self) -> Dict[str, Any]:
+        """
+        获取缓存统计信息。
+
+        :return: 包含 hits、misses、sets、deletes、hit_rate、size、maxsize 的字典
+        """
+        pass
+
+    @abstractmethod
+    def record_hit(self) -> None:
+        """记录一次缓存命中。"""
+        pass
+
+    @abstractmethod
+    def record_miss(self) -> None:
+        """记录一次缓存未命中。"""
         pass
 
 
 class InMemoryCache(BaseCache):
+    """
+    内存缓存实现。
+
+    特性：
+    - LRU 淘汰策略：超过 maxsize 时淘汰最久未使用的缓存
+    - TTL 过期：支持按秒设置缓存存活时间
+    - 线程安全：使用 RLock 保证并发安全
+    - 命中统计：记录 hits、misses、sets、deletes
+
+    :param maxsize: 最大缓存条目数，默认 1000
+    """
+
     def __init__(self, maxsize: int = 1000):
         self._cache: OrderedDict[str, CacheEntry] = OrderedDict()
         self._maxsize = maxsize
@@ -123,7 +191,27 @@ class InMemoryCache(BaseCache):
         for key in keys_to_delete:
             del self._cache[key]
 
-    def _get_without_stats(self, key: str) -> Optional[Response]:
+    def _copy_response(self, response: Response) -> Response:
+        copied = Response()
+        copied.status_code = response.status_code
+        copied.headers = CaseInsensitiveDict(response.headers)
+        copied.url = response.url
+        copied.history = list(response.history)
+        copied.encoding = response.encoding
+        copied.reason = response.reason
+        copied.elapsed = response.elapsed
+        copied.request = response.request
+        copied._content = response._content if response._content is not False else False
+        copied._content_consumed = response._content_consumed
+        if isinstance(response.cookies, RequestsCookieJar):
+            copied.cookies = response.cookies.copy()
+        else:
+            copied.cookies = RequestsCookieJar()
+            for cookie in response.cookies:
+                copied.cookies.set_cookie(cookie)
+        return copied
+
+    def get_quietly(self, key: str) -> Optional[Response]:
         with self._lock:
             self._cleanup_expired()
             if key in self._cache:
@@ -186,23 +274,13 @@ class InMemoryCache(BaseCache):
                 "maxsize": self._maxsize,
             }
 
-    def _copy_response(self, response: Response) -> Response:
-        try:
-            return pickle.loads(pickle.dumps(response))
-        except (pickle.PicklingError, TypeError):
-            copied = Response()
-            copied.status_code = response.status_code
-            copied.headers = CaseInsensitiveDict(response.headers)
-            copied.url = response.url
-            copied.history = list(response.history)
-            copied.encoding = response.encoding
-            copied.reason = response.reason
-            copied.cookies = response.cookies.copy()
-            copied.elapsed = response.elapsed
-            copied.request = response.request
-            copied._content = response._content if response._content is not False else False
-            copied._content_consumed = response._content_consumed
-            return copied
+    def record_hit(self) -> None:
+        with self._lock:
+            self._hits += 1
+
+    def record_miss(self) -> None:
+        with self._lock:
+            self._misses += 1
 
 try:
     from urllib3.contrib.socks import SOCKSProxyManager
@@ -846,7 +924,34 @@ class HTTPAdapter(BaseAdapter):
 
 
 class CacheAdapter(BaseAdapter):
+    """
+    缓存适配器。
+
+    特性：
+    - 按 URL + 参数生成缓存键（参数自动排序，保证 ?a=1&b=2 和 ?b=2&a=1 为同一键）
+    - 支持 TTL 过期
+    - 并发同键只触发一次真实请求（双重检查锁定）
+    - 缓存层可替换（需实现 BaseCache 接口）
+    - 支持手动失效（按 key、按 URL、全部清空）
+    - 命中统计
+
+    缓存键生成规则：
+    1. 解析 URL，提取 scheme、netloc、path、query、fragment
+    2. 对 query 参数进行排序（保证参数顺序不影响缓存键）
+    3. 重新组装规范化的 URL
+    4. 使用 SHA256(Method|NormalizedURL) 生成最终缓存键
+
+    :param cache: 缓存层实现，默认使用 InMemoryCache
+    :param ttl: 默认存活时间（秒），默认 300 秒
+    :param cache_methods: 需要缓存的 HTTP 方法，默认只缓存 GET
+    :param adapter: 底层 HTTP 适配器，默认使用 HTTPAdapter
+    :param kwargs: 传递给默认 HTTPAdapter 的参数
+    """
+
     DEFAULT_TTL = 300
+    _CACHEABLE_STATUS_CODES = frozenset(
+        [200, 203, 204, 206, 300, 301, 404, 405, 410, 414, 501]
+    )
 
     def __init__(
         self,
@@ -859,29 +964,60 @@ class CacheAdapter(BaseAdapter):
         super().__init__()
         self._cache = cache if cache is not None else InMemoryCache()
         self._ttl = ttl if ttl is not None else self.DEFAULT_TTL
-        self._cache_methods = set(cache_methods)
+        self._cache_methods = set(m.upper() for m in cache_methods)
         self._adapter = adapter if adapter is not None else HTTPAdapter(**kwargs)
-        self._request_locks: Dict[str, threading.Lock] = {}
+        self._request_locks: OrderedDict[str, threading.Lock] = OrderedDict()
         self._locks_lock = threading.RLock()
 
+    def _normalize_url(self, url: str) -> str:
+        """
+        规范化 URL：对 query 参数排序。
+
+        保证 ?a=1&b=2 和 ?b=2&a=1 生成相同的缓存键。
+        """
+        parsed = urlsplit(url)
+        query = parsed.query
+        if query:
+            params = parse_qs(query, keep_blank_values=True)
+            sorted_params = sorted(params.items())
+            normalized_query = urlencode(sorted_params, doseq=True)
+            parsed = parsed._replace(query=normalized_query)
+        return urlunsplit(parsed)
+
     def _get_or_create_lock(self, key: str) -> threading.Lock:
+        """
+        获取或创建请求锁。
+
+        使用 LRU 策略管理锁字典，防止无界增长。
+        """
         with self._locks_lock:
-            if key not in self._request_locks:
-                self._request_locks[key] = threading.Lock()
-            return self._request_locks[key]
+            if key in self._request_locks:
+                self._request_locks.move_to_end(key)
+                return self._request_locks[key]
+            
+            if len(self._request_locks) >= MAX_LOCKS:
+                self._request_locks.popitem(last=False)
+            
+            lock = threading.Lock()
+            self._request_locks[key] = lock
+            return lock
 
     def _generate_cache_key(self, request: "PreparedRequest") -> str:
-        url = request.url
-        method = request.method
-        key_parts = [method.upper(), url]
-        key_string = "|".join(key_parts)
+        """
+        生成缓存键。
+
+        缓存键 = SHA256(Method|NormalizedURL)
+        其中 NormalizedURL 是参数排序后的规范化 URL。
+        """
+        normalized_url = self._normalize_url(request.url)
+        key_string = f"{request.method.upper()}|{normalized_url}"
         return hashlib.sha256(key_string.encode("utf-8")).hexdigest()
 
     def _should_cache(self, request: "PreparedRequest", response: Optional[Response] = None) -> bool:
         if request.method.upper() not in self._cache_methods:
             return False
         if response is not None:
-            if response.status_code not in (200, 203, 204, 206, 300, 301, 404, 405, 410, 414, 501):
+            if response.status_code not in self._CACHEABLE_STATUS_CODES:
                 return False
         return True
 
@@ -900,20 +1036,19 @@ class CacheAdapter(BaseAdapter):
 
         cache_key = self._generate_cache_key(request)
         
-        cached_response = self._cache._get_without_stats(cache_key)
+        cached_response = self._cache.get_quietly(cache_key)
         if cached_response is not None:
-            self._cache._hits += 1
+            self._cache.record_hit()
             return cached_response
 
         request_lock = self._get_or_create_lock(cache_key)
         with request_lock:
-            cached_response = self._cache._get_without_stats(cache_key)
+            cached_response = self._cache.get_quietly(cache_key)
             if cached_response is not None:
-                self._cache._hits += 1
+                self._cache.record_hit()
                 return cached_response
 
-            self._cache._misses += 1
-            
+            self._cache.record_miss()
             response = self._adapter.send(
                 request,
                 stream=stream,
@@ -927,8 +1062,6 @@ class CacheAdapter(BaseAdapter):
                 if not stream:
                     _ = response.content
                 self._cache.set(cache_key, response, self._ttl)
-            else:
-                self._cache._sets -= 1
 
             return response
 
@@ -943,7 +1076,7 @@ class CacheAdapter(BaseAdapter):
         return self._cache.delete(key)
 
     def invalidate_url(self, url: str, method: str = "GET") -> bool:
-        from .models import Request, PreparedRequest
+        from .models import Request
         req = Request(method=method.upper(), url=url).prepare()
         key = self._generate_cache_key(req)
         return self._cache.delete(key)
