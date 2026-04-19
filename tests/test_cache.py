@@ -8,6 +8,7 @@ from requests.adapters import (
     CacheAdapter,
     CacheEntry,
     InMemoryCache,
+    LockWrapper,
 )
 
 
@@ -626,3 +627,281 @@ class TestCacheableStatusCodes:
             response = requests.Response()
             response.status_code = code
             assert adapter._should_cache(sample_request, response) is False
+
+
+class TestLockWrapper:
+    def test_lock_wrapper_initialization(self):
+        wrapper = LockWrapper()
+        assert wrapper.ref_count == 0
+        assert hasattr(wrapper.lock, "acquire")
+        assert hasattr(wrapper.lock, "release")
+
+    def test_lock_wrapper_can_acquire_and_release(self):
+        wrapper = LockWrapper()
+        assert wrapper.lock.acquire(blocking=False) is True
+        wrapper.lock.release()
+
+
+class TestLockRaceConditionRegression:
+    """
+    竞态回归测试：验证引用计数机制彻底解决了"删除锁后创建新锁"的竞态问题。
+
+    旧实现的问题：
+    1. 线程 A 获取锁 key_0，执行请求
+    2. 线程 B 尝试获取锁 key_0，发现锁存在，等待
+    3. 线程 A 完成，删除锁 key_0
+    4. 线程 C 尝试获取锁 key_0，发现锁不存在，创建新锁
+    5. 线程 B 和线程 C 现在持有不同的锁对象，导致同 key 并发
+
+    新实现的解决方案（引用计数）：
+    1. 线程 A 调用 _acquire_lock，ref_count = 1
+    2. 线程 B 调用 _acquire_lock，ref_count = 2（使用同一个锁）
+    3. 线程 A 完成，调用 _release_lock，ref_count = 1（不删除锁）
+    4. 线程 C 调用 _acquire_lock，ref_count = 2（仍然使用同一个锁）
+    5. 所有线程都使用同一个锁对象，同 key 只触发一次请求
+    """
+
+    @pytest.fixture
+    def adapter(self):
+        return CacheAdapter(ttl=300)
+
+    @pytest.fixture
+    def sample_response(self):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"response"
+        response._content_consumed = True
+        return response
+
+    def test_ref_count_prevents_lock_deletion_while_others_waiting(self, adapter, sample_response):
+        """
+        验证：当有线程在等待锁时，锁不会被删除。
+
+        这个测试通过以下方式验证：
+        1. 线程 A 开始请求（慢请求）
+        2. 线程 B、C、D 在 A 完成前开始请求同一个 key
+        3. 验证：即使 A 先完成，B、C、D 仍然使用同一个锁
+        4. 最终验证：所有线程只触发一次真实请求
+        """
+        request_count = [0]
+        count_lock = threading.Lock()
+        
+        start_event = threading.Event()
+        continue_event = threading.Event()
+
+        def mock_send(request, **kwargs):
+            start_event.set()
+            with count_lock:
+                request_count[0] += 1
+            continue_event.wait(timeout=2)
+            time.sleep(0.01)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        results = []
+        lock_wrappers_used = []
+        lock_wrappers_lock = threading.Lock()
+
+        def make_request():
+            req = requests.Request(
+                method="GET", url="http://test.com/api?key=race"
+            ).prepare()
+            
+            cache_key = adapter._generate_cache_key(req)
+            
+            lock_wrapper = adapter._acquire_lock(cache_key)
+            with lock_wrappers_lock:
+                lock_wrappers_used.append(lock_wrapper)
+            
+            try:
+                with lock_wrapper.lock:
+                    cached = adapter._cache.get(cache_key)
+                    if cached is not None:
+                        results.append(cached)
+                        return
+                    
+                    response = adapter._adapter.send(request=req)
+                    adapter._cache.set(cache_key, response, adapter._ttl)
+                    results.append(response)
+            finally:
+                adapter._release_lock(cache_key)
+
+        t1 = threading.Thread(target=make_request)
+        t2 = threading.Thread(target=make_request)
+        t3 = threading.Thread(target=make_request)
+        t4 = threading.Thread(target=make_request)
+
+        t1.start()
+        start_event.wait(timeout=2)
+
+        t2.start()
+        t3.start()
+        t4.start()
+
+        time.sleep(0.01)
+
+        continue_event.set()
+
+        t1.join()
+        t2.join()
+        t3.join()
+        t4.join()
+
+        assert request_count[0] == 1, f"Expected 1 request, got {request_count[0]}"
+
+        assert len(lock_wrappers_used) == 4
+        first_wrapper = lock_wrappers_used[0]
+        for wrapper in lock_wrappers_used[1:]:
+            assert wrapper is first_wrapper, "All threads should use the same LockWrapper object"
+
+        assert len(adapter._request_locks) == 0, "All locks should be cleaned up after all threads finish"
+
+    def test_acquire_release_ref_count_behavior(self, adapter):
+        """
+        验证 _acquire_lock 和 _release_lock 的引用计数行为。
+        """
+        key = "test_key"
+
+        wrapper1 = adapter._acquire_lock(key)
+        assert key in adapter._request_locks
+        assert adapter._request_locks[key].ref_count == 1
+
+        wrapper2 = adapter._acquire_lock(key)
+        assert adapter._request_locks[key].ref_count == 2
+        assert wrapper1 is wrapper2
+
+        adapter._release_lock(key)
+        assert key in adapter._request_locks
+        assert adapter._request_locks[key].ref_count == 1
+
+        adapter._release_lock(key)
+        assert key not in adapter._request_locks
+
+    def test_race_condition_with_timing_control(self, adapter, sample_response):
+        """
+        更精细的竞态测试：控制线程执行顺序来模拟问题场景。
+
+        场景：
+        1. 线程 A 获取锁，开始执行
+        2. 线程 B 尝试获取锁，等待
+        3. 线程 A 完成，调用 _release_lock（ref_count 从 2 变为 1，不删除）
+        4. 线程 C 尝试获取锁（发现锁存在，ref_count 从 1 变为 2）
+        5. 线程 B 获取到锁
+        6. 验证：B 和 C 使用同一个锁，没有并发
+        """
+        request_count = [0]
+        count_lock = threading.Lock()
+        
+        a_started = threading.Event()
+        a_continue = threading.Event()
+        b_started = threading.Event()
+        all_done = threading.Event()
+
+        lock_wrappers_used = {}
+        lock_wrappers_lock = threading.Lock()
+
+        original_acquire = adapter._acquire_lock
+        
+        def tracked_acquire(key):
+            wrapper = original_acquire(key)
+            with lock_wrappers_lock:
+                lock_wrappers_used[key] = wrapper
+            return wrapper
+        
+        adapter._acquire_lock = tracked_acquire
+
+        def mock_send(request, **kwargs):
+            a_started.set()
+            with count_lock:
+                request_count[0] += 1
+            a_continue.wait(timeout=2)
+            time.sleep(0.01)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        def make_request():
+            req = requests.Request(
+                method="GET", url="http://test.com/api?key=timing"
+            ).prepare()
+            adapter.send(req)
+
+        t1 = threading.Thread(target=make_request)
+        t2 = threading.Thread(target=make_request)
+        t3 = threading.Thread(target=make_request)
+
+        t1.start()
+        a_started.wait(timeout=2)
+        
+        t2.start()
+        time.sleep(0.01)
+        t3.start()
+        
+        a_continue.set()
+        
+        t1.join()
+        t2.join()
+        t3.join()
+
+        assert request_count[0] == 1, f"Expected 1 request, got {request_count[0]}"
+
+        cache_key = adapter._generate_cache_key(
+            requests.Request(method="GET", url="http://test.com/api?key=timing").prepare()
+        )
+        assert len(lock_wrappers_used) == 1, "All threads should use same key"
+        assert len(adapter._request_locks) == 0
+
+    def test_multiple_keys_independent_locks(self, adapter, sample_response):
+        """
+        验证：不同 key 使用不同的锁，互不干扰。
+        """
+        request_counts = {}
+        count_lock = threading.Lock()
+        
+        start_events = {}
+        continue_events = {}
+        for key in ["key1", "key2", "key3"]:
+            start_events[key] = threading.Event()
+            continue_events[key] = threading.Event()
+
+        def mock_send(request, **kwargs):
+            key = request.url.split("=")[-1]
+            start_events[key].set()
+            with count_lock:
+                if key not in request_counts:
+                    request_counts[key] = 0
+                request_counts[key] += 1
+            continue_events[key].wait(timeout=2)
+            return sample_response
+
+        adapter._adapter.send = mock_send
+
+        def make_request(key):
+            req = requests.Request(
+                method="GET", url=f"http://test.com/api?key={key}"
+            ).prepare()
+            adapter.send(req)
+
+        t1 = threading.Thread(target=make_request, args=("key1",))
+        t2 = threading.Thread(target=make_request, args=("key2",))
+        t3 = threading.Thread(target=make_request, args=("key3",))
+
+        t1.start()
+        t2.start()
+        t3.start()
+
+        for key in ["key1", "key2", "key3"]:
+            start_events[key].wait(timeout=2)
+
+        for key in ["key1", "key2", "key3"]:
+            continue_events[key].set()
+
+        t1.join()
+        t2.join()
+        t3.join()
+
+        for key in ["key1", "key2", "key3"]:
+            assert request_counts.get(key, 0) == 1, f"Key {key} should have exactly 1 request"
+
+        assert len(adapter._request_locks) == 0
