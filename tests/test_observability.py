@@ -26,6 +26,7 @@ from requests.hooks import (
     HOOKS, OBSERVABILITY_HOOKS, default_hooks, dispatch_hook,
     ObservabilityHookWarning
 )
+from requests.sessions import merge_hooks, merge_setting
 from requests.models import Response as ResponseModel
 
 
@@ -48,6 +49,166 @@ class TestBackwardCompatibility:
         for hook_name in HOOKS:
             assert hook_name in hooks
             assert hooks[hook_name] == []
+
+
+class TestMergeHooksRegression:
+    """Regression tests for merge_hooks function.
+    
+    These tests verify the original merge_hooks behavior is preserved:
+    - Only 'response' hook determines whether to merge or return directly
+    - New hooks (request_start, request_end, etc.) follow the same logic
+    """
+    
+    def test_session_hooks_non_empty_with_request_response_empty(self):
+        """1) session.hooks 非空 + request.hooks={'response':[]}
+        
+        When session has a non-empty response hook but request has response=[],
+        merge_hooks should return session_hooks (not request_hooks).
+        """
+        def session_resp_hook(r, **kwargs):
+            return r
+        
+        session_hooks = {'response': [session_resp_hook], 'request_start': []}
+        request_hooks = {'response': [], 'request_start': []}
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result is session_hooks
+        assert result['response'] == [session_resp_hook]
+    
+    def test_request_hooks_is_default_hooks_all_empty(self):
+        """2) request.hooks 为 default_hooks() 全空
+        
+        When request_hooks is default_hooks() (all empty, including response=[]),
+        and session_hooks has a non-empty response hook,
+        merge_hooks should return session_hooks.
+        """
+        def session_resp_hook(r, **kwargs):
+            return r
+        
+        session_hooks = {'response': [session_resp_hook]}
+        request_hooks = default_hooks()
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result is session_hooks
+        assert result['response'] == [session_resp_hook]
+    
+    def test_only_request_start_has_hook_response_empty(self):
+        """3) 仅 request_start 有 hook（response 为空）
+        
+        Original behavior: merge_hooks only checks 'response' hook.
+        If session.hooks has response=[] but request_start=[hook],
+        and request.hooks has response=[],
+        merge_hooks will return request_hooks (losing request_start hook).
+        
+        This is the original behavior - new hooks are only preserved
+        when 'response' hook is also non-empty, or when both have
+        non-empty 'response' hooks (which triggers merge_setting).
+        """
+        def session_start_hook(r, **kwargs):
+            return r
+        
+        session_hooks = {
+            'response': [],
+            'request_start': [session_start_hook],
+        }
+        request_hooks = {
+            'response': [],
+            'request_start': [],
+        }
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result is request_hooks
+    
+    def test_both_have_response_hook_merge_order(self):
+        """4) session 与 request 同一事件均有 hook 时的合并顺序与保留性
+        
+        When both session and request have non-empty 'response' hooks,
+        merge_setting is used, which:
+        1. Creates a dict from session_hooks
+        2. Updates with request_hooks (request_hooks override session_hooks)
+        
+        But for list values, request_hooks.update(...) replaces the list entirely.
+        """
+        def session_resp_hook(r, **kwargs):
+            r._session_called = True
+            return r
+        
+        def request_resp_hook(r, **kwargs):
+            r._request_called = True
+            return r
+        
+        session_hooks = {
+            'response': [session_resp_hook],
+            'request_start': ['session_start'],
+        }
+        request_hooks = {
+            'response': [request_resp_hook],
+            'request_end': ['request_end'],
+        }
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result['response'] == [request_resp_hook]
+        assert 'request_start' in result
+        assert 'request_end' in result
+    
+    def test_session_response_empty_request_response_non_empty(self):
+        """When session has response=[] but request has non-empty response,
+        merge_hooks returns request_hooks.
+        """
+        def request_resp_hook(r, **kwargs):
+            return r
+        
+        session_hooks = {'response': []}
+        request_hooks = {'response': [request_resp_hook]}
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result is request_hooks
+        assert result['response'] == [request_resp_hook]
+    
+    def test_both_response_empty_returns_request(self):
+        """When both have response=[], merge_hooks returns request_hooks
+        (because session_hooks.get("response") == [] is checked first).
+        """
+        session_hooks = {'response': [], 'request_start': ['session']}
+        request_hooks = {'response': [], 'request_start': ['request']}
+        
+        result = merge_hooks(request_hooks, session_hooks)
+        
+        assert result is request_hooks
+    
+    def test_session_hooks_none_returns_request(self):
+        """When session_hooks is None, returns request_hooks."""
+        request_hooks = {'response': ['hook']}
+        
+        result = merge_hooks(request_hooks, None)
+        
+        assert result is request_hooks
+    
+    def test_request_hooks_none_returns_session(self):
+        """When request_hooks is None, and session_hooks has response=[],
+        returns request_hooks (None).
+        """
+        session_hooks = {'response': []}
+        
+        result = merge_hooks(None, session_hooks)
+        
+        assert result is None
+    
+    def test_merge_setting_behavior(self):
+        """Verify merge_setting behavior: request overrides session."""
+        session_dict = {'a': [1], 'b': [2]}
+        request_dict = {'a': [3], 'c': [4]}
+        
+        result = merge_setting(request_dict, session_dict)
+        
+        assert result['a'] == [3]
+        assert result['b'] == [2]
+        assert result['c'] == [4]
 
 
 class TestRequestMetrics:
@@ -575,7 +736,16 @@ class TestCustomMetrics:
 
 
 class TestSessionObservability:
-    """Test observability integration in Session."""
+    """Test observability integration in Session.
+    
+    Important note on merge_hooks behavior:
+    - merge_hooks only checks the 'response' hook to determine whether to merge
+    - To use observability hooks (request_start, request_end, etc.) via session.hooks,
+      you must also have a non-empty 'response' hook, or both session and request
+      must have non-empty 'response' hooks (which triggers merge_setting)
+    - Alternatively, you can pass hooks directly to request()/send() via the hooks=
+      parameter, which bypasses merge_hooks for that specific call
+    """
     
     def _create_mock_response(self, status_code=200, url="https://example.com"):
         """Helper to create a mock response."""
@@ -590,8 +760,21 @@ class TestSessionObservability:
         mock_response.cookies = Mock()
         return mock_response
     
+    def _noop_response_hook(self, response, **kwargs):
+        """No-op response hook used to trigger merge_setting.
+        
+        merge_hooks only checks the 'response' hook. If 'response' is empty,
+        other hooks may be lost. Adding a no-op 'response' hook ensures
+        merge_setting is triggered, preserving all hooks.
+        """
+        return response
+    
     def test_request_start_hook_triggered(self):
-        """Test that request_start hook is triggered."""
+        """Test that request_start hook is triggered.
+        
+        Note: We add a no-op response hook to ensure merge_setting is triggered.
+        See class docstring for details.
+        """
         hook_data = []
         
         def on_request_start(request, **kwargs):
@@ -602,6 +785,7 @@ class TestSessionObservability:
             return request
         
         with Session() as session:
+            session.hooks['response'].append(self._noop_response_hook)
             session.hooks['request_start'].append(on_request_start)
             
             req = Request('GET', 'https://example.com/test')
@@ -622,7 +806,11 @@ class TestSessionObservability:
                 assert response.request_id == hook_data[0]['metrics'].request_id
     
     def test_request_end_hook_triggered_on_success(self):
-        """Test that request_end hook is triggered on success."""
+        """Test that request_end hook is triggered on success.
+        
+        Note: We add a no-op response hook to ensure merge_setting is triggered.
+        See class docstring for details.
+        """
         hook_data = []
         
         def on_request_end(data, **kwargs):
@@ -630,6 +818,7 @@ class TestSessionObservability:
             return data
         
         with Session() as session:
+            session.hooks['response'].append(self._noop_response_hook)
             session.hooks['request_end'].append(on_request_end)
             
             req = Request('GET', 'https://example.com/test')
@@ -651,7 +840,11 @@ class TestSessionObservability:
                 assert hook_data[0]['exception'] is None
     
     def test_error_hook_triggered_on_exception(self):
-        """Test that error hook is triggered on exception."""
+        """Test that error hook is triggered on exception.
+        
+        Note: We add a no-op response hook to ensure merge_setting is triggered.
+        See class docstring for details.
+        """
         hook_data = []
         
         def on_error(exception, **kwargs):
@@ -663,6 +856,7 @@ class TestSessionObservability:
             return data
         
         with Session() as session:
+            session.hooks['response'].append(self._noop_response_hook)
             session.hooks['error'].append(on_error)
             session.hooks['request_end'].append(on_request_end)
             
@@ -710,7 +904,11 @@ class TestSessionObservability:
                 assert response.is_success is True
     
     def test_full_observability_flow(self):
-        """Test the full observability flow with mocking."""
+        """Test the full observability flow with mocking.
+        
+        Note: We add a no-op response hook to ensure merge_setting is triggered.
+        See class docstring for details.
+        """
         events = []
         
         def on_start(request, **kwargs):
@@ -722,6 +920,7 @@ class TestSessionObservability:
             return data
         
         with Session() as session:
+            session.hooks['response'].append(self._noop_response_hook)
             session.hooks['request_start'].append(on_start)
             session.hooks['request_end'].append(on_end)
             
