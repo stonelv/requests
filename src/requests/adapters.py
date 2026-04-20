@@ -8,6 +8,7 @@ and maintain connections.
 
 import os.path
 import socket  # noqa: F401
+import ssl
 import typing
 import warnings
 
@@ -72,6 +73,81 @@ DEFAULT_POOLSIZE = 10
 DEFAULT_RETRIES = 0
 DEFAULT_POOL_TIMEOUT = None
 
+# 定义合法的 TLS 版本值
+VALID_TLS_VERSIONS = ['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3']
+
+# SSLContext 缓存，键为 (tls_version, ciphers) 元组
+_ssl_context_cache = {}
+
+
+def validate_tls_version(tls_version: str) -> None:
+    """验证 TLS 版本是否合法"""
+    if tls_version is not None and tls_version not in VALID_TLS_VERSIONS:
+        raise ValueError(
+            f"Invalid tls_version: {tls_version}. "
+            f"Valid values are: {VALID_TLS_VERSIONS}"
+        )
+
+
+def validate_ciphers(ciphers: str) -> None:
+    """验证加密套件字符串是否合法"""
+    import ssl
+    
+    if ciphers is not None:
+        # 尝试设置加密套件，以验证其合法性
+        try:
+            # 创建一个临时上下文来验证
+            context = ssl.create_default_context()
+            context.set_ciphers(ciphers)
+        except ssl.SSLError as e:
+            raise ValueError(f"Invalid ciphers string: {ciphers}. Error: {e}")
+
+
+def get_ssl_context(tls_version: str = None, ciphers: str = None) -> ssl.SSLContext:
+    """
+    获取 SSLContext，相同配置会复用相同的上下文。
+    
+    :param tls_version: TLS 版本
+    :param ciphers: 加密套件字符串
+    :return: 配置好的 SSLContext
+    """
+    import ssl
+    
+    # 生成缓存键
+    cache_key = (tls_version, ciphers)
+    
+    # 检查缓存
+    if cache_key in _ssl_context_cache:
+        return _ssl_context_cache[cache_key]
+    
+    # 创建新的 SSLContext
+    context = ssl.create_default_context()
+    
+    # 设置 TLS 版本
+    if tls_version is not None:
+        # 根据字符串设置 TLS 版本
+        if tls_version == 'TLSv1':
+            context.min_version = ssl.TLSVersion.TLSv1
+            context.max_version = ssl.TLSVersion.TLSv1
+        elif tls_version == 'TLSv1.1':
+            context.min_version = ssl.TLSVersion.TLSv1_1
+            context.max_version = ssl.TLSVersion.TLSv1_1
+        elif tls_version == 'TLSv1.2':
+            context.min_version = ssl.TLSVersion.TLSv1_2
+            context.max_version = ssl.TLSVersion.TLSv1_2
+        elif tls_version == 'TLSv1.3':
+            context.min_version = ssl.TLSVersion.TLSv1_3
+            context.max_version = ssl.TLSVersion.TLSv1_3
+    
+    # 设置加密套件
+    if ciphers is not None:
+        context.set_ciphers(ciphers)
+    
+    # 缓存 SSLContext
+    _ssl_context_cache[cache_key] = context
+    
+    return context
+
 
 def _urllib3_request_context(
     request: "PreparedRequest",
@@ -86,6 +162,10 @@ def _urllib3_request_context(
     parsed_request_url = urlparse(request.url)
     scheme = parsed_request_url.scheme.lower()
     port = parsed_request_url.port
+
+    # 验证参数
+    validate_tls_version(tls_version)
+    validate_ciphers(ciphers)
 
     cert_reqs = "CERT_REQUIRED"
     if verify is False:
@@ -104,23 +184,13 @@ def _urllib3_request_context(
             # According to our docs, we allow users to specify just the client
             # cert path
             pool_kwargs["cert_file"] = client_cert
-    # Handle TLS version and ciphers by creating/modifying SSL context
+
+    # 处理 TLS 版本和加密套件
     if tls_version is not None or ciphers is not None:
-        import ssl
-        # Create a new SSL context or use the default one
-        context = ssl.create_default_context()
-        if tls_version is not None:
-            # Set TLS version
-            if tls_version == 'TLSv1.2':
-                context.min_version = ssl.TLSVersion.TLSv1_2
-                context.max_version = ssl.TLSVersion.TLSv1_2
-            elif tls_version == 'TLSv1.3':
-                context.min_version = ssl.TLSVersion.TLSv1_3
-                context.max_version = ssl.TLSVersion.TLSv1_3
-        if ciphers is not None:
-            # Set ciphers
-            context.set_ciphers(ciphers)
+        # 获取或创建 SSLContext
+        context = get_ssl_context(tls_version, ciphers)
         pool_kwargs["ssl_context"] = context
+    
     host_params = {
         "scheme": scheme,
         "host": parsed_request_url.hostname,
