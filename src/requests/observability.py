@@ -40,6 +40,10 @@ class RequestMetrics:
         end_time: Timestamp when the request completed (seconds since epoch).
         redirect_count: Number of redirects followed.
         retry_count: Number of retries attempted.
+            Note: Due to urllib3's internal design, this is only populated
+            when retries are exhausted (i.e., when the request fails with
+            RetryError/ConnectionError). If retries succeed, the retry count
+            is not available and will be 0.
         final_status: Final HTTP status code (or None if request failed).
         exception: Exception if the request failed, None otherwise.
         extra: Additional user-defined metrics.

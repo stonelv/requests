@@ -43,6 +43,7 @@ from .exceptions import (
     RetryError,
     SSLError,
 )
+from .hooks import dispatch_hook
 from .models import Response
 from .structures import CaseInsensitiveDict
 from .utils import (
@@ -212,6 +213,32 @@ class HTTPAdapter(BaseAdapter):
         self.init_poolmanager(
             self._pool_connections, self._pool_maxsize, block=self._pool_block
         )
+
+    def _get_retry_count_from_error(self, error):
+        """Extract retry count from a MaxRetryError.
+        
+        This method attempts to extract the number of retries from a
+        MaxRetryError. If the error has a 'history' attribute (list of
+        retry attempts), its length is the retry count. Otherwise, falls
+        back to checking the Retry object or returns 0.
+        
+        Note: Due to urllib3's internal design, this only provides the
+        retry count when retries are exhausted (MaxRetryError is raised).
+        If retries succeed, the retry count is not available.
+        
+        :param error: A MaxRetryError instance.
+        :return: The number of retries attempted.
+        :rtype: int
+        """
+        if hasattr(error, 'history') and error.history is not None:
+            return len(error.history)
+        
+        if hasattr(error, 'pool') and hasattr(error.pool, 'connection_pool_kw'):
+            retry = error.pool.connection_pool_kw.get('retries')
+            if retry is not None and hasattr(retry, 'total'):
+                return retry.total if retry.total is not None else 0
+        
+        return 0
 
     def init_poolmanager(
         self, connections, maxsize, block=DEFAULT_POOLBLOCK, **pool_kwargs
@@ -588,7 +615,8 @@ class HTTPAdapter(BaseAdapter):
         return headers
 
     def send(
-        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None
+        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None,
+        metrics=None, hooks=None
     ):
         """Sends PreparedRequest object. Returns Response object.
 
@@ -603,6 +631,8 @@ class HTTPAdapter(BaseAdapter):
             must be a path to a CA bundle to use
         :param cert: (optional) Any user-provided SSL certificate to be trusted.
         :param proxies: (optional) The proxies dictionary to apply to the request.
+        :param metrics: (optional) RequestMetrics object for tracking retry count.
+        :param hooks: (optional) Hooks dictionary for triggering retry events.
         :rtype: requests.Response
         """
 
@@ -659,6 +689,20 @@ class HTTPAdapter(BaseAdapter):
             raise ConnectionError(err, request=request)
 
         except MaxRetryError as e:
+            retry_count = self._get_retry_count_from_error(e)
+            
+            if metrics is not None and retry_count > 0:
+                for _ in range(retry_count):
+                    metrics.increment_retry()
+            
+            if hooks is not None and retry_count > 0:
+                retry_data = {
+                    "exception": e,
+                    "retry_count": retry_count,
+                    "metrics": metrics,
+                }
+                dispatch_hook("retry", hooks, retry_data)
+            
             if isinstance(e.reason, ConnectTimeoutError):
                 # TODO: Remove this in 3.0.0: see #2811
                 if not isinstance(e.reason, NewConnectionError):

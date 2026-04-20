@@ -6,61 +6,31 @@ These tests verify:
 2. New observability features work correctly
 3. Event hooks are triggered properly
 4. Metrics are collected correctly
+
+Note: These tests use mocking only, no external network dependencies.
 """
 
 import pytest
+import warnings
 from unittest.mock import Mock, patch, MagicMock
 from datetime import timedelta
+import datetime
 import json
+import logging
 
-import requests
 from requests import (
     Session, Request, PreparedRequest, Response,
     RequestMetrics, RequestContext, generate_request_id
 )
-from requests.hooks import HOOKS, default_hooks, dispatch_hook
-from requests.models import Response
+from requests.hooks import (
+    HOOKS, OBSERVABILITY_HOOKS, default_hooks, dispatch_hook,
+    RequestWarning
+)
+from requests.models import Response as ResponseModel
 
 
 class TestBackwardCompatibility:
     """Test that existing API still works."""
-    
-    def test_basic_get_still_works(self, httpbin):
-        """Test that a simple GET request still works."""
-        response = requests.get(httpbin.url + "/get")
-        assert response.status_code == 200
-        assert isinstance(response.json(), dict)
-    
-    def test_session_still_works(self, httpbin):
-        """Test that Session usage still works."""
-        with Session() as session:
-            response = session.get(httpbin.url + "/get")
-            assert response.status_code == 200
-    
-    def test_response_attributes_unchanged(self, httpbin):
-        """Test that Response attributes are unchanged."""
-        response = requests.get(httpbin.url + "/get")
-        assert hasattr(response, 'status_code')
-        assert hasattr(response, 'headers')
-        assert hasattr(response, 'url')
-        assert hasattr(response, 'history')
-        assert hasattr(response, 'elapsed')
-        assert hasattr(response, 'request')
-        assert hasattr(response, 'cookies')
-    
-    def test_existing_hooks_still_work(self, httpbin):
-        """Test that existing 'response' hook still works."""
-        hook_called = []
-        
-        def response_hook(response, **kwargs):
-            hook_called.append(True)
-            return response
-        
-        with Session() as session:
-            session.hooks['response'].append(response_hook)
-            response = session.get(httpbin.url + "/get")
-            assert len(hook_called) == 1
-            assert response.status_code == 200
     
     def test_prepare_request_still_works(self):
         """Test that prepare_request still works."""
@@ -71,13 +41,14 @@ class TestBackwardCompatibility:
             assert prepared.method == 'GET'
             assert prepared.url == 'https://example.com/test'
     
-    def test_send_with_prepared_still_works(self, httpbin):
-        """Test that send with PreparedRequest still works."""
-        with Session() as session:
-            req = Request('GET', httpbin.url + "/get")
-            prepared = session.prepare_request(req)
-            response = session.send(prepared)
-            assert response.status_code == 200
+    def test_default_hooks_original_behavior(self):
+        """Test that default_hooks still includes 'response' and new hooks."""
+        hooks = default_hooks()
+        assert 'response' in hooks
+        # New hooks should also be present
+        for hook_name in HOOKS:
+            assert hook_name in hooks
+            assert hooks[hook_name] == []
 
 
 class TestRequestMetrics:
@@ -215,6 +186,15 @@ class TestRequestMetrics:
         assert 'elapsed_seconds' in d
         assert 'start_time' in d
         assert 'end_time' in d
+    
+    def test_request_metrics_repr(self):
+        """Test __repr__ method."""
+        metrics = RequestMetrics()
+        metrics.end(status=200)
+        repr_str = repr(metrics)
+        
+        assert 'RequestMetrics' in repr_str
+        assert 'id=' in repr_str
 
 
 class TestRequestContext:
@@ -265,106 +245,100 @@ class TestNewHooks:
         for hook in expected_hooks:
             assert hook in HOOKS
     
-    def test_default_hooks_includes_all_events(self):
-        """Test that default_hooks creates empty lists for all events."""
-        hooks = default_hooks()
+    def test_observability_hooks_constant(self):
+        """Test that OBSERVABILITY_HOOKS contains only new hooks."""
+        # response should NOT be in observability hooks
+        assert 'response' not in OBSERVABILITY_HOOKS
         
-        for hook_name in HOOKS:
-            assert hook_name in hooks
-            assert hooks[hook_name] == []
+        # New hooks should be in observability hooks
+        for hook_name in ['request_start', 'request_end', 'redirect', 'retry', 'error']:
+            assert hook_name in OBSERVABILITY_HOOKS
     
-    def test_dispatch_hook_swallows_exceptions(self):
-        """Test that dispatch_hook swallows exceptions from hooks."""
+    def test_response_hook_exceptions_propagate(self):
+        """Test that response hook exceptions propagate (backward compatibility)."""
         
-        def bad_hook(data, **kwargs):
-            raise ValueError("This hook is broken")
+        def bad_response_hook(response, **kwargs):
+            raise ValueError("Response hook error")
         
-        # Should not raise
-        result = dispatch_hook('test', {'test': [bad_hook]}, 'data')
-        assert result == 'data'  # Should return original data
+        # Should raise the exception
+        with pytest.raises(ValueError, match="Response hook error"):
+            dispatch_hook('response', {'response': [bad_response_hook]}, 'data')
     
-    def test_request_start_hook_triggered(self, httpbin):
-        """Test that request_start hook is triggered."""
-        hook_data = []
+    def test_observability_hook_exceptions_are_isolated(self):
+        """Test that observability hook exceptions are isolated (don't propagate)."""
         
-        def on_request_start(request, **kwargs):
-            hook_data.append({
-                'request': request,
-                'metrics': kwargs.get('metrics'),
-            })
-            return request
+        def bad_observability_hook(data, **kwargs):
+            raise ValueError("Observability hook error")
         
-        with Session() as session:
-            session.hooks['request_start'].append(on_request_start)
-            response = session.get(httpbin.url + "/get")
+        # Should NOT raise, but should emit warning
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
             
-            assert len(hook_data) == 1
-            assert hook_data[0]['request'] is not None
-            assert isinstance(hook_data[0]['request'], PreparedRequest)
-            assert hook_data[0]['metrics'] is not None
-            assert isinstance(hook_data[0]['metrics'], RequestMetrics)
+            result = dispatch_hook('request_start', {'request_start': [bad_observability_hook]}, 'data')
+            
+            # Should return original data
+            assert result == 'data'
+            
+            # Should have emitted a warning
+            assert len(w) >= 1
+            assert issubclass(w[-1].category, RequestWarning)
+            assert "Observability hook" in str(w[-1].message)
     
-    def test_request_end_hook_triggered_on_success(self, httpbin):
-        """Test that request_end hook is triggered on success."""
-        hook_data = []
+    def test_observability_hook_exceptions_logged(self, caplog):
+        """Test that observability hook exceptions are logged."""
         
-        def on_request_end(data, **kwargs):
-            hook_data.append(data)
-            return data
+        def bad_observability_hook(data, **kwargs):
+            raise ValueError("Observability hook error")
         
-        with Session() as session:
-            session.hooks['request_end'].append(on_request_end)
-            response = session.get(httpbin.url + "/get")
+        with caplog.at_level(logging.WARNING):
+            dispatch_hook('request_end', {'request_end': [bad_observability_hook]}, 'data')
             
-            assert len(hook_data) == 1
-            assert 'response' in hook_data[0]
-            assert hook_data[0]['response'] is response
-            assert 'metrics' in hook_data[0]
-            assert hook_data[0]['exception'] is None
+            # Should have logged a warning
+            warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+            assert len(warning_records) >= 1
+            assert "Observability hook" in warning_records[0].message
     
-    def test_error_hook_triggered(self):
-        """Test that error hook is triggered on exception."""
-        hook_data = []
+    def test_request_warning_class(self):
+        """Test RequestWarning class."""
+        assert issubclass(RequestWarning, Warning)
         
-        def on_error(exception, **kwargs):
-            hook_data.append(exception)
-            return exception
+        warning = RequestWarning("Test warning")
+        assert str(warning) == "Test warning"
+    
+    def test_response_hook_can_modify_data(self):
+        """Test that response hook can modify data (original behavior)."""
         
-        def on_request_end(data, **kwargs):
-            hook_data.append(('request_end', data))
-            return data
+        def modify_hook(data, **kwargs):
+            return data + "_modified"
         
-        with Session() as session:
-            session.hooks['error'].append(on_error)
-            session.hooks['request_end'].append(on_request_end)
-            
-            with patch.object(session, 'get_adapter') as mock_get_adapter:
-                mock_adapter = Mock()
-                mock_adapter.send.side_effect = ValueError("Connection failed")
-                mock_get_adapter.return_value = mock_adapter
-                
-                with pytest.raises(ValueError):
-                    session.get("http://example.com/test")
-            
-            # Both error and request_end should be triggered
-            assert len(hook_data) >= 1
-            # Check that error hook was called with the exception
-            error_calls = [h for h in hook_data if isinstance(h, ValueError)]
-            assert len(error_calls) >= 1
-            
-            # Check that request_end was called with exception data
-            request_end_calls = [h for h in hook_data if isinstance(h, tuple) and h[0] == 'request_end']
-            assert len(request_end_calls) >= 1
-            assert request_end_calls[0][1]['exception'] is not None
-            assert request_end_calls[0][1]['response'] is None
+        result = dispatch_hook('response', {'response': [modify_hook]}, 'original')
+        assert result == 'original_modified'
+    
+    def test_observability_hook_can_modify_data(self):
+        """Test that observability hook can also modify data."""
+        
+        def modify_hook(data, **kwargs):
+            return data + "_modified"
+        
+        result = dispatch_hook('request_start', {'request_start': [modify_hook]}, 'original')
+        assert result == 'original_modified'
+    
+    def test_none_return_does_not_modify(self):
+        """Test that returning None from hook does not modify data."""
+        
+        def none_hook(data, **kwargs):
+            return None
+        
+        result = dispatch_hook('response', {'response': [none_hook]}, 'original')
+        assert result == 'original'
 
 
 class TestResponseObservabilityAttributes:
     """Test the new observability attributes on Response."""
     
-    def test_response_has_new_attributes(self, httpbin):
+    def test_response_has_new_attributes(self):
         """Test that Response has all new observability attributes."""
-        response = requests.get(httpbin.url + "/get")
+        response = Response()
         
         # Check new properties
         assert hasattr(response, 'request_id')
@@ -374,77 +348,88 @@ class TestResponseObservabilityAttributes:
         assert hasattr(response, 'metrics')
         assert hasattr(response, 'get_metrics_dict')
     
-    def test_response_request_id(self, httpbin):
-        """Test that request_id is available on Response."""
-        response = requests.get(httpbin.url + "/get")
-        
-        assert response.request_id is not None
-        assert isinstance(response.request_id, str)
-        assert len(response.request_id) == 36  # UUID4 format
+    def test_response_request_id_none_when_no_metrics(self):
+        """Test that request_id is None when no metrics are available."""
+        response = Response()
+        assert response.request_id is None
     
-    def test_response_redirect_count(self, httpbin):
-        """Test redirect_count on Response."""
-        # Simple request with no redirects
-        response = requests.get(httpbin.url + "/get")
-        assert response.redirect_count == 0
+    def test_response_request_id_with_metrics(self):
+        """Test that request_id returns metrics.request_id when available."""
+        response = Response()
+        metrics = RequestMetrics()
+        response._metrics = metrics
         
-        # Response created directly (no metrics) should fallback to history length
-        direct_response = Response()
-        direct_response.history = ['fake', 'history', 'items']
-        assert direct_response.redirect_count == 3
+        assert response.request_id == metrics.request_id
     
-    def test_response_retry_count(self, httpbin):
-        """Test retry_count on Response."""
-        response = requests.get(httpbin.url + "/get")
+    def test_response_redirect_count_fallback(self):
+        """Test redirect_count falls back to history length when no metrics."""
+        response = Response()
+        response.history = ['redirect1', 'redirect2', 'redirect3']
+        assert response.redirect_count == 3
+    
+    def test_response_redirect_count_with_metrics(self):
+        """Test redirect_count uses metrics.redirect_count when available."""
+        response = Response()
+        metrics = RequestMetrics()
+        metrics.increment_redirect()
+        metrics.increment_redirect()
+        response._metrics = metrics
+        response.history = ['should', 'not', 'be', 'used']
+        
+        assert response.redirect_count == 2  # From metrics, not history
+    
+    def test_response_retry_count_default(self):
+        """Test retry_count returns 0 when no metrics."""
+        response = Response()
         assert response.retry_count == 0
-        
-        # Direct response should return 0
-        direct_response = Response()
-        assert direct_response.retry_count == 0
     
-    def test_response_is_success(self, httpbin):
-        """Test is_success on Response."""
-        # 200 is success
-        response = requests.get(httpbin.url + "/status/200")
+    def test_response_retry_count_with_metrics(self):
+        """Test retry_count uses metrics.retry_count when available."""
+        response = Response()
+        metrics = RequestMetrics()
+        metrics.increment_retry()
+        metrics.increment_retry()
+        response._metrics = metrics
+        
+        assert response.retry_count == 2
+    
+    def test_response_is_success_without_metrics(self):
+        """Test is_success without metrics uses status_code."""
+        response = Response()
+        response.status_code = 200
         assert response.is_success is True
         
-        # 300-level is success
-        # Note: we can't easily test 3xx because requests follows redirects
-        # But we can test the property directly
-        direct_response = Response()
-        direct_response.status_code = 301
-        assert direct_response.is_success is True
+        response.status_code = 301
+        assert response.is_success is True
         
-        # 400-level is not success
-        direct_response2 = Response()
-        direct_response2.status_code = 404
-        assert direct_response2.is_success is False
+        response.status_code = 404
+        assert response.is_success is False
         
-        # 500-level is not success
-        direct_response3 = Response()
-        direct_response3.status_code = 500
-        assert direct_response3.is_success is False
+        response.status_code = 500
+        assert response.is_success is False
+        
+        response.status_code = None
+        assert response.is_success is False
     
-    def test_response_metrics_property(self, httpbin):
-        """Test that metrics property returns the metrics object."""
-        response = requests.get(httpbin.url + "/get")
+    def test_response_is_success_with_metrics(self):
+        """Test is_success uses metrics.is_success when available."""
+        response = Response()
+        response.status_code = 404  # Should be ignored when metrics is available
         
-        assert response.metrics is not None
-        assert isinstance(response.metrics, RequestMetrics)
-        assert response.metrics.request_id == response.request_id
+        metrics = RequestMetrics()
+        metrics.end(status=200)  # Success
+        response._metrics = metrics
+        
+        assert response.is_success is True  # From metrics
     
-    def test_response_get_metrics_dict(self, httpbin):
-        """Test get_metrics_dict method."""
-        response = requests.get(httpbin.url + "/get")
+    def test_response_metrics_property(self):
+        """Test metrics property returns _metrics."""
+        response = Response()
+        assert response.metrics is None
         
-        metrics_dict = response.get_metrics_dict()
-        
-        assert isinstance(metrics_dict, dict)
-        assert metrics_dict['request_id'] == response.request_id
-        assert metrics_dict['method'] == 'GET'
-        assert metrics_dict['final_status'] == 200
-        assert metrics_dict['is_success'] is True
-        assert 'elapsed_seconds' in metrics_dict
+        metrics = RequestMetrics()
+        response._metrics = metrics
+        assert response.metrics is metrics
     
     def test_direct_response_get_metrics_dict(self):
         """Test get_metrics_dict on Response created directly."""
@@ -459,41 +444,216 @@ class TestResponseObservabilityAttributes:
         assert metrics_dict['final_status'] == 200
         assert metrics_dict['final_url'] == "https://example.com/test"
         assert metrics_dict['is_success'] is True
+        assert 'elapsed_seconds' in metrics_dict
+    
+    def test_response_with_metrics_get_metrics_dict(self):
+        """Test get_metrics_dict when metrics is available."""
+        response = Response()
+        metrics = RequestMetrics(
+            method="POST",
+            url="https://original.url",
+        )
+        metrics.final_url = "https://final.url"
+        metrics.start()
+        metrics.end(status=201)
+        metrics.increment_redirect()
+        response._metrics = metrics
+        
+        metrics_dict = response.get_metrics_dict()
+        
+        assert metrics_dict['request_id'] == metrics.request_id
+        assert metrics_dict['method'] == 'POST'
+        assert metrics_dict['url'] == 'https://original.url'
+        assert metrics_dict['final_url'] == 'https://final.url'
+        assert metrics_dict['final_status'] == 201
+        assert metrics_dict['redirect_count'] == 1
+        assert metrics_dict['is_success'] is True
 
 
 class TestCustomMetrics:
     """Test passing custom metrics to send()."""
     
-    def test_send_with_custom_metrics(self, httpbin):
+    def _create_mock_response(self, status_code=200, url="https://example.com"):
+        """Helper to create a mock response."""
+        mock_response = Response()
+        mock_response.status_code = status_code
+        mock_response.url = url
+        mock_response.history = []
+        mock_response.elapsed = timedelta(seconds=0.5)
+        mock_response._content = b'{"ok": true}'
+        mock_response._content_consumed = True
+        mock_response.raw = Mock()
+        mock_response.cookies = Mock()
+        return mock_response
+    
+    def test_send_with_custom_metrics(self):
         """Test that custom metrics can be passed to send()."""
         custom_id = "my-custom-trace-id-12345"
         
         with Session() as session:
-            # Create custom metrics
             custom_metrics = RequestMetrics(
                 request_id=custom_id,
                 method="GET",
                 url="https://custom.url/original",
             )
             
-            # Prepare request
-            req = Request('GET', httpbin.url + "/get")
+            req = Request('GET', 'https://example.com/test')
             prepared = session.prepare_request(req)
             
-            # Send with custom metrics
-            response = session.send(prepared, metrics=custom_metrics)
+            mock_response = self._create_mock_response(url="https://custom.url/final")
             
-            # Verify custom metrics were used
-            assert response.request_id == custom_id
-            assert response.metrics is custom_metrics
-            assert response.metrics.final_status == 200
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                response = session.send(prepared, metrics=custom_metrics)
+                
+                assert response.request_id == custom_id
+                assert response.metrics is custom_metrics
+                assert response.metrics.final_status == 200
+                assert response.metrics.final_url == "https://custom.url/final"
 
 
-class TestIntegration:
-    """Integration tests for observability features."""
+class TestSessionObservability:
+    """Test observability integration in Session."""
     
-    def test_full_observability_flow(self, httpbin):
-        """Test the full observability flow."""
+    def _create_mock_response(self, status_code=200, url="https://example.com"):
+        """Helper to create a mock response."""
+        mock_response = Response()
+        mock_response.status_code = status_code
+        mock_response.url = url
+        mock_response.history = []
+        mock_response.elapsed = timedelta(seconds=0.5)
+        mock_response._content = b'{"ok": true}'
+        mock_response._content_consumed = True
+        mock_response.raw = Mock()
+        mock_response.cookies = Mock()
+        return mock_response
+    
+    def test_request_start_hook_triggered(self):
+        """Test that request_start hook is triggered."""
+        hook_data = []
+        
+        def on_request_start(request, **kwargs):
+            hook_data.append({
+                'request': request,
+                'metrics': kwargs.get('metrics'),
+            })
+            return request
+        
+        with Session() as session:
+            session.hooks['request_start'].append(on_request_start)
+            
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
+            
+            mock_response = self._create_mock_response()
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                response = session.send(prepared)
+                
+                assert len(hook_data) == 1
+                assert hook_data[0]['request'] is not None
+                assert isinstance(hook_data[0]['metrics'], RequestMetrics)
+                assert response.request_id == hook_data[0]['metrics'].request_id
+    
+    def test_request_end_hook_triggered_on_success(self):
+        """Test that request_end hook is triggered on success."""
+        hook_data = []
+        
+        def on_request_end(data, **kwargs):
+            hook_data.append(data)
+            return data
+        
+        with Session() as session:
+            session.hooks['request_end'].append(on_request_end)
+            
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
+            
+            mock_response = self._create_mock_response()
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                response = session.send(prepared)
+                
+                assert len(hook_data) == 1
+                assert 'response' in hook_data[0]
+                assert hook_data[0]['response'] is response
+                assert 'metrics' in hook_data[0]
+                assert hook_data[0]['exception'] is None
+    
+    def test_error_hook_triggered_on_exception(self):
+        """Test that error hook is triggered on exception."""
+        hook_data = []
+        
+        def on_error(exception, **kwargs):
+            hook_data.append(('error', exception, kwargs.get('metrics')))
+            return exception
+        
+        def on_request_end(data, **kwargs):
+            hook_data.append(('request_end', data))
+            return data
+        
+        with Session() as session:
+            session.hooks['error'].append(on_error)
+            session.hooks['request_end'].append(on_request_end)
+            
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
+            
+            test_exception = ValueError("Connection failed")
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.side_effect = test_exception
+                mock_get_adapter.return_value = mock_adapter
+                
+                with pytest.raises(ValueError):
+                    session.send(prepared)
+            
+            # Check that error hook was called
+            error_calls = [h for h in hook_data if h[0] == 'error']
+            assert len(error_calls) == 1
+            assert error_calls[0][1] is test_exception
+            assert isinstance(error_calls[0][2], RequestMetrics)
+            
+            # Check that request_end was called
+            request_end_calls = [h for h in hook_data if h[0] == 'request_end']
+            assert len(request_end_calls) == 1
+            assert request_end_calls[0][1]['exception'] is test_exception
+            assert request_end_calls[0][1]['response'] is None
+    
+    def test_response_metrics_attached(self):
+        """Test that metrics is attached to response."""
+        with Session() as session:
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
+            
+            mock_response = self._create_mock_response()
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                response = session.send(prepared)
+                
+                assert response._metrics is not None
+                assert isinstance(response._metrics, RequestMetrics)
+                assert response.request_id is not None
+                assert response.is_success is True
+    
+    def test_full_observability_flow(self):
+        """Test the full observability flow with mocking."""
         events = []
         
         def on_start(request, **kwargs):
@@ -508,73 +668,113 @@ class TestIntegration:
             session.hooks['request_start'].append(on_start)
             session.hooks['request_end'].append(on_end)
             
-            response = session.get(httpbin.url + "/get")
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
             
-            # Verify events were captured
-            assert len(events) == 2
+            mock_response = self._create_mock_response()
             
-            # Start event
-            assert events[0][0] == 'start'
-            assert events[0][1] == 'GET'
-            assert events[0][3] is not None
-            
-            # End event
-            assert events[1][0] == 'end'
-            assert events[1][1] is response
-            assert events[1][2] is not None
-            
-            # Verify response metrics
-            assert response.request_id is not None
-            assert response.redirect_count == 0
-            assert response.retry_count == 0
-            assert response.is_success is True
-            
-            # Verify metrics dict
-            metrics_dict = response.get_metrics_dict()
-            assert metrics_dict['request_id'] == response.request_id
-            assert metrics_dict['final_status'] == 200
-            assert metrics_dict['is_success'] is True
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                response = session.send(prepared)
+                
+                # Verify events were captured
+                assert len(events) == 2
+                
+                # Start event
+                assert events[0][0] == 'start'
+                assert events[0][1] == 'GET'
+                assert events[0][2] == 'https://example.com/test'
+                assert events[0][3] is not None
+                
+                # End event
+                assert events[1][0] == 'end'
+                assert events[1][1] is response
+                assert events[1][2] is not None
+                
+                # Verify response metrics
+                assert response.request_id is not None
+                assert response.redirect_count == 0
+                assert response.retry_count == 0
+                assert response.is_success is True
+                
+                # Verify metrics dict
+                metrics_dict = response.get_metrics_dict()
+                assert metrics_dict['request_id'] == response.request_id
+                assert metrics_dict['final_status'] == 200
+                assert metrics_dict['is_success'] is True
+
+
+class TestHookIsolation:
+    """Test that observability hooks are isolated from main request flow."""
     
-    def test_structured_logging_scenario(self, httpbin):
-        """Test a realistic structured logging scenario."""
-        log_entries = []
+    def _create_mock_response(self):
+        """Helper to create a mock response."""
+        mock_response = Response()
+        mock_response.status_code = 200
+        mock_response.url = "https://example.com"
+        mock_response.history = []
+        mock_response.elapsed = timedelta(seconds=0.5)
+        mock_response._content = b'{"ok": true}'
+        mock_response._content_consumed = True
+        mock_response.raw = Mock()
+        mock_response.cookies = Mock()
+        return mock_response
+    
+    def test_bad_observability_hook_does_not_break_request(self):
+        """Test that a failing observability hook doesn't break the request."""
         
-        def logging_hook(data, **kwargs):
-            response = data.get('response')
-            exception = data.get('exception')
-            metrics = data.get('metrics')
-            
-            log_entry = {
-                'request_id': metrics.request_id if metrics else None,
-                'method': metrics.method if metrics else None,
-                'url': metrics.url if metrics else None,
-                'final_url': metrics.final_url if metrics else None,
-            }
-            
-            if response:
-                log_entry.update({
-                    'status': 'success',
-                    'status_code': response.status_code,
-                    'elapsed_seconds': metrics.elapsed.total_seconds() if metrics else None,
-                    'redirect_count': metrics.redirect_count if metrics else 0,
-                })
-            else:
-                log_entry.update({
-                    'status': 'error',
-                    'error_type': type(exception).__name__ if exception else None,
-                })
-            
-            log_entries.append(log_entry)
-            return data
+        def bad_start_hook(request, **kwargs):
+            raise RuntimeError("Hook failed!")
+        
+        def bad_end_hook(data, **kwargs):
+            raise ValueError("End hook failed!")
         
         with Session() as session:
-            session.hooks['request_end'].append(logging_hook)
+            session.hooks['request_start'].append(bad_start_hook)
+            session.hooks['request_end'].append(bad_end_hook)
             
-            # Successful request
-            response = session.get(httpbin.url + "/get")
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
             
-            assert len(log_entries) == 1
-            assert log_entries[0]['status'] == 'success'
-            assert log_entries[0]['status_code'] == 200
-            assert log_entries[0]['request_id'] == response.request_id
-            assert log_entries[0]['redirect_count'] == 0
+            mock_response = self._create_mock_response()
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                # Should NOT raise - hooks are isolated
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RequestWarning)
+                    
+                    response = session.send(prepared)
+                    
+                    # Request should still succeed
+                    assert response.status_code == 200
+                    assert response.request_id is not None
+    
+    def test_response_hook_still_propagates_exceptions(self):
+        """Test that response hook exceptions still propagate (backward compatibility)."""
+        
+        def bad_response_hook(response, **kwargs):
+            raise ValueError("Response hook error")
+        
+        with Session() as session:
+            session.hooks['response'].append(bad_response_hook)
+            
+            req = Request('GET', 'https://example.com/test')
+            prepared = session.prepare_request(req)
+            
+            mock_response = self._create_mock_response()
+            
+            with patch.object(session, 'get_adapter') as mock_get_adapter:
+                mock_adapter = Mock()
+                mock_adapter.send.return_value = mock_response
+                mock_get_adapter.return_value = mock_adapter
+                
+                # Should raise - response hook exceptions propagate
+                with pytest.raises(ValueError, match="Response hook error"):
+                    session.send(prepared)
