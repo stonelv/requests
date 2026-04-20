@@ -659,6 +659,7 @@ class Response:
         self._content = False
         self._content_consumed = False
         self._next = None
+        self._metrics = None
 
         #: Integer Code of responded HTTP Status, e.g. 404 or 200.
         self.status_code = None
@@ -701,6 +702,93 @@ class Response:
         #: The :class:`PreparedRequest <PreparedRequest>` object to which this
         #: is a response.
         self.request = None
+
+    @property
+    def request_id(self) -> str:
+        """Unique identifier for this request.
+        
+        Returns the request ID generated for this request lifecycle.
+        If no metrics are available (e.g., in older code paths), returns None.
+        
+        :rtype: str or None
+        """
+        if self._metrics is not None:
+            return self._metrics.request_id
+        return None
+
+    @property
+    def redirect_count(self) -> int:
+        """Number of redirects followed during this request.
+        
+        :rtype: int
+        """
+        if self._metrics is not None:
+            return self._metrics.redirect_count
+        return len(self.history) if self.history else 0
+
+    @property
+    def retry_count(self) -> int:
+        """Number of retries attempted during this request.
+        
+        :rtype: int
+        """
+        if self._metrics is not None:
+            return self._metrics.retry_count
+        return 0
+
+    @property
+    def is_success(self) -> bool:
+        """Whether the request completed successfully.
+        
+        A request is considered successful if:
+        - It completed without exception
+        - The status code is 2xx or 3xx (non-error)
+        
+        :rtype: bool
+        """
+        if self._metrics is not None:
+            return self._metrics.is_success
+        return self.status_code is not None and 200 <= self.status_code < 400
+
+    @property
+    def metrics(self):
+        """Full metrics object for this request.
+        
+        Returns the RequestMetrics object containing detailed metrics
+        about this request lifecycle. Can be None if metrics are not
+        available (e.g., in older code paths or direct Response creation).
+        
+        :rtype: RequestMetrics or None
+        """
+        return self._metrics
+
+    def get_metrics_dict(self) -> dict:
+        """Get metrics as a dictionary for logging/serialization.
+        
+        Returns a dictionary with request_id, method, url, final_url,
+        elapsed_seconds, redirect_count, retry_count, final_status,
+        and is_success.
+        
+        :rtype: dict
+        """
+        if self._metrics is not None:
+            return self._metrics.to_dict()
+        return {
+            "request_id": None,
+            "method": self.request.method if self.request else None,
+            "url": self.request.url if self.request else None,
+            "final_url": self.url,
+            "start_time": None,
+            "end_time": None,
+            "elapsed_seconds": self.elapsed.total_seconds(),
+            "redirect_count": len(self.history) if self.history else 0,
+            "retry_count": 0,
+            "final_status": self.status_code,
+            "is_success": self.is_success,
+            "exception_type": None,
+            "exception_message": None,
+            "extra": {},
+        }
 
     def __enter__(self):
         return self
