@@ -175,6 +175,7 @@ from .exceptions import (
     URLRequired,
 )
 from .models import PreparedRequest, Request, Response
+from .observability import RequestContext, RequestMetrics, generate_request_id
 from .sessions import Session, session
 from .status_codes import codes
 

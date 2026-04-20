@@ -28,6 +28,7 @@ from .exceptions import (
     TooManyRedirects,
 )
 from .hooks import default_hooks, dispatch_hook
+from .observability import RequestMetrics, generate_request_id
 
 # formerly defined here, reexposed here for backward compatibility
 from .models import (  # noqa: F401
@@ -166,9 +167,13 @@ class SessionRedirectMixin:
         cert=None,
         proxies=None,
         yield_requests=False,
+        metrics=None,
         **adapter_kwargs,
     ):
-        """Receives a Response. Returns a generator of Responses or Requests."""
+        """Receives a Response. Returns a generator of Responses or Requests.
+        
+        :param metrics: Optional RequestMetrics object for tracking redirects.
+        """
 
         hist = []  # keep track of history
 
@@ -259,6 +264,16 @@ class SessionRedirectMixin:
             # Override the original request.
             req = prepared_request
 
+            # Track redirect and dispatch hook
+            if metrics is not None:
+                metrics.increment_redirect()
+                redirect_data = {
+                    "response": resp,
+                    "next_request": prepared_request,
+                    "metrics": metrics,
+                }
+                dispatch_hook("redirect", req.hooks, redirect_data)
+
             if yield_requests:
                 yield req
             else:
@@ -270,6 +285,7 @@ class SessionRedirectMixin:
                     cert=cert,
                     proxies=proxies,
                     allow_redirects=False,
+                    metrics=metrics,
                     **adapter_kwargs,
                 )
 
@@ -673,6 +689,8 @@ class Session(SessionRedirectMixin):
     def send(self, request, **kwargs):
         """Send a given PreparedRequest.
 
+        :param request: The PreparedRequest to send.
+        :param metrics: Optional RequestMetrics object for tracking.
         :rtype: requests.Response
         """
         # Set defaults that the hooks can utilize to ensure they always have
@@ -692,60 +710,100 @@ class Session(SessionRedirectMixin):
         allow_redirects = kwargs.pop("allow_redirects", True)
         stream = kwargs.get("stream")
         hooks = request.hooks
+        
+        # Get or create metrics for observability
+        metrics = kwargs.pop("metrics", None)
+        is_top_level = metrics is None
+        
+        if is_top_level:
+            metrics = RequestMetrics(
+                method=request.method,
+                url=request.url,
+            )
+            metrics.start()
+            dispatch_hook("request_start", hooks, request, metrics=metrics)
 
-        # Get the appropriate adapter to use
-        adapter = self.get_adapter(url=request.url)
+        try:
+            # Get the appropriate adapter to use
+            adapter = self.get_adapter(url=request.url)
 
-        # Start time (approximately) of the request
-        start = preferred_clock()
+            # Start time (approximately) of the request
+            start = preferred_clock()
 
-        # Send the request
-        r = adapter.send(request, **kwargs)
+            # Send the request
+            r = adapter.send(request, **kwargs)
 
-        # Total elapsed time of the request (approximately)
-        elapsed = preferred_clock() - start
-        r.elapsed = timedelta(seconds=elapsed)
+            # Total elapsed time of the request (approximately)
+            elapsed = preferred_clock() - start
+            r.elapsed = timedelta(seconds=elapsed)
 
-        # Response manipulation hooks
-        r = dispatch_hook("response", hooks, r, **kwargs)
+            # Response manipulation hooks
+            r = dispatch_hook("response", hooks, r, **kwargs)
 
-        # Persist cookies
-        if r.history:
-            # If the hooks create history then we want those cookies too
-            for resp in r.history:
-                extract_cookies_to_jar(self.cookies, resp.request, resp.raw)
+            # Persist cookies
+            if r.history:
+                # If the hooks create history then we want those cookies too
+                for resp in r.history:
+                    extract_cookies_to_jar(self.cookies, resp.request, resp.raw)
 
-        extract_cookies_to_jar(self.cookies, request, r.raw)
+            extract_cookies_to_jar(self.cookies, request, r.raw)
 
-        # Resolve redirects if allowed.
-        if allow_redirects:
-            # Redirect resolving generator.
-            gen = self.resolve_redirects(r, request, **kwargs)
-            history = [resp for resp in gen]
-        else:
-            history = []
+            # Resolve redirects if allowed.
+            if allow_redirects:
+                # Redirect resolving generator.
+                gen = self.resolve_redirects(r, request, metrics=metrics, **kwargs)
+                history = [resp for resp in gen]
+            else:
+                history = []
 
-        # Shuffle things around if there's history.
-        if history:
-            # Insert the first (original) request at the start
-            history.insert(0, r)
-            # Get the last request made
-            r = history.pop()
-            r.history = history
+            # Shuffle things around if there's history.
+            if history:
+                # Insert the first (original) request at the start
+                history.insert(0, r)
+                # Get the last request made
+                r = history.pop()
+                r.history = history
 
-        # If redirects aren't being followed, store the response on the Request for Response.next().
-        if not allow_redirects:
-            try:
-                r._next = next(
-                    self.resolve_redirects(r, request, yield_requests=True, **kwargs)
-                )
-            except StopIteration:
-                pass
+            # If redirects aren't being followed, store the response on the Request for Response.next().
+            if not allow_redirects:
+                try:
+                    r._next = next(
+                        self.resolve_redirects(r, request, yield_requests=True, metrics=metrics, **kwargs)
+                    )
+                except StopIteration:
+                    pass
 
-        if not stream:
-            r.content
+            if not stream:
+                r.content
 
-        return r
+            # Update metrics with final status
+            if is_top_level:
+                metrics.final_url = r.url
+                metrics.end(status=r.status_code)
+                end_data = {
+                    "response": r,
+                    "exception": None,
+                    "metrics": metrics,
+                }
+                dispatch_hook("request_end", hooks, end_data)
+            
+            # Attach metrics to response for access by caller
+            r._metrics = metrics
+
+            return r
+
+        except Exception as e:
+            # Handle errors for observability
+            if is_top_level and metrics is not None:
+                metrics.end(exception=e)
+                dispatch_hook("error", hooks, e)
+                end_data = {
+                    "response": None,
+                    "exception": e,
+                    "metrics": metrics,
+                }
+                dispatch_hook("request_end", hooks, end_data)
+            raise
 
     def merge_environment_settings(self, url, proxies, stream, verify, cert):
         """
