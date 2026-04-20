@@ -385,6 +385,8 @@ class Session(SessionRedirectMixin):
         "stream",
         "trust_env",
         "max_redirects",
+        "tls_version",
+        "ciphers",
     ]
 
     def __init__(self):
@@ -436,6 +438,12 @@ class Session(SessionRedirectMixin):
         #: Trust environment settings for proxy configuration, default
         #: authentication and similar.
         self.trust_env = True
+
+        #: TLS version default for connections.
+        self.tls_version = None
+
+        #: Ciphers default for connections.
+        self.ciphers = None
 
         #: A CookieJar containing all currently outstanding cookies set on this
         #: session. By default it is a
@@ -515,6 +523,8 @@ class Session(SessionRedirectMixin):
         verify=None,
         cert=None,
         json=None,
+        tls_version=None,
+        ciphers=None,
     ):
         """Constructs a :class:`Request <Request>`, prepares it and sends it.
         Returns :class:`Response <Response>` object.
@@ -557,6 +567,8 @@ class Session(SessionRedirectMixin):
             may be useful during local development or testing.
         :param cert: (optional) if String, path to ssl client cert file (.pem).
             If Tuple, ('cert', 'key') pair.
+        :param tls_version: (optional) TLS version to use for the connection. Accepts values like ``'TLSv1.2'``, ``'TLSv1.3'``, etc.
+        :param ciphers: (optional) String of ciphers to use for the connection, in OpenSSL cipher list format.
         :rtype: requests.Response
         """
         # Create the Request.
@@ -577,7 +589,7 @@ class Session(SessionRedirectMixin):
         proxies = proxies or {}
 
         settings = self.merge_environment_settings(
-            prep.url, proxies, stream, verify, cert
+            prep.url, proxies, stream, verify, cert, tls_version, ciphers
         )
 
         # Send the request.
@@ -747,7 +759,7 @@ class Session(SessionRedirectMixin):
 
         return r
 
-    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+    def merge_environment_settings(self, url, proxies, stream, verify, cert, tls_version=None, ciphers=None):
         """
         Check the environment and merge it with some settings.
 
@@ -775,8 +787,10 @@ class Session(SessionRedirectMixin):
         stream = merge_setting(stream, self.stream)
         verify = merge_setting(verify, self.verify)
         cert = merge_setting(cert, self.cert)
+        tls_version = merge_setting(tls_version, self.tls_version)
+        ciphers = merge_setting(ciphers, self.ciphers)
 
-        return {"proxies": proxies, "stream": stream, "verify": verify, "cert": cert}
+        return {"proxies": proxies, "stream": stream, "verify": verify, "cert": cert, "tls_version": tls_version, "ciphers": ciphers}
 
     def get_adapter(self, url):
         """

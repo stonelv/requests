@@ -41,6 +41,8 @@ def request(method, url, **kwargs):
             to a CA bundle to use. Defaults to ``True``.
     :param stream: (optional) if ``False``, the response content will be immediately downloaded.
     :param cert: (optional) if String, path to ssl client cert file (.pem). If Tuple, ('cert', 'key') pair.
+    :param tls_version: (optional) TLS version to use for the connection. Accepts values like ``'TLSv1.2'``, ``'TLSv1.3'``, etc.
+    :param ciphers: (optional) String of ciphers to use for the connection, in OpenSSL cipher list format.
     :return: :class:`Response <Response>` object
     :rtype: requests.Response
 

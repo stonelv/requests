@@ -78,6 +78,8 @@ def _urllib3_request_context(
     verify: "bool | str | None",
     client_cert: "typing.Tuple[str, str] | str | None",
     poolmanager: "PoolManager",
+    tls_version: "str | None" = None,
+    ciphers: "str | None" = None,
 ) -> "(typing.Dict[str, typing.Any], typing.Dict[str, typing.Any])":
     host_params = {}
     pool_kwargs = {}
@@ -102,6 +104,23 @@ def _urllib3_request_context(
             # According to our docs, we allow users to specify just the client
             # cert path
             pool_kwargs["cert_file"] = client_cert
+    # Handle TLS version and ciphers by creating/modifying SSL context
+    if tls_version is not None or ciphers is not None:
+        import ssl
+        # Create a new SSL context or use the default one
+        context = ssl.create_default_context()
+        if tls_version is not None:
+            # Set TLS version
+            if tls_version == 'TLSv1.2':
+                context.min_version = ssl.TLSVersion.TLSv1_2
+                context.max_version = ssl.TLSVersion.TLSv1_2
+            elif tls_version == 'TLSv1.3':
+                context.min_version = ssl.TLSVersion.TLSv1_3
+                context.max_version = ssl.TLSVersion.TLSv1_3
+        if ciphers is not None:
+            # Set ciphers
+            context.set_ciphers(ciphers)
+        pool_kwargs["ssl_context"] = context
     host_params = {
         "scheme": scheme,
         "host": parsed_request_url.hostname,
@@ -370,7 +389,7 @@ class HTTPAdapter(BaseAdapter):
 
         return response
 
-    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+    def build_connection_pool_key_attributes(self, request, verify, cert=None, tls_version=None, ciphers=None):
         """Build the PoolKey attributes used by urllib3 to return a connection.
 
         This looks at the PreparedRequest, the user-specified verify value,
@@ -392,6 +411,10 @@ class HTTPAdapter(BaseAdapter):
         * If ``"cert"`` is specified, ``"cert_file"`` will always be set. If
           ``"cert"`` is a tuple with a second item, ``"key_file"`` will also
           be present
+        * If ``"tls_version"`` is specified, it will be used to set the TLS version
+          for the connection
+        * If ``"ciphers"`` is specified, it will be used to set the ciphers for the
+          connection
 
         To override these settings, one may subclass this class, call this
         method and use the above logic to change parameters as desired. For
@@ -413,14 +436,18 @@ class HTTPAdapter(BaseAdapter):
             the path to a file which holds both certificate and key) or a
             tuple of length 2 with the certificate file path and key file
             path.
+        :param tls_version:
+            (optional) TLS version to use for the connection.
+        :param ciphers:
+            (optional) String of ciphers to use for the connection, in OpenSSL cipher list format.
         :returns:
             A tuple of two dictionaries. The first is the "host parameters"
             portion of the Pool Key including scheme, hostname, and port. The
             second is a dictionary of SSLContext related parameters.
         """
-        return _urllib3_request_context(request, verify, cert, self.poolmanager)
+        return _urllib3_request_context(request, verify, cert, self.poolmanager, tls_version, ciphers)
 
-    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None, tls_version=None, ciphers=None):
         """Returns a urllib3 connection for the given request and TLS settings.
         This should not be called from user code, and is only exposed for use
         when subclassing the :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
@@ -437,6 +464,10 @@ class HTTPAdapter(BaseAdapter):
         :param cert:
             (optional) Any user-provided SSL certificate to be used for client
             authentication (a.k.a., mTLS).
+        :param tls_version:
+            (optional) TLS version to use for the connection.
+        :param ciphers:
+            (optional) String of ciphers to use for the connection, in OpenSSL cipher list format.
         :rtype:
             urllib3.ConnectionPool
         """
@@ -446,6 +477,8 @@ class HTTPAdapter(BaseAdapter):
                 request,
                 verify,
                 cert,
+                tls_version,
+                ciphers,
             )
         except ValueError as e:
             raise InvalidURL(e, request=request)
@@ -588,7 +621,7 @@ class HTTPAdapter(BaseAdapter):
         return headers
 
     def send(
-        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None
+        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None, tls_version=None, ciphers=None
     ):
         """Sends PreparedRequest object. Returns Response object.
 
@@ -603,12 +636,14 @@ class HTTPAdapter(BaseAdapter):
             must be a path to a CA bundle to use
         :param cert: (optional) Any user-provided SSL certificate to be trusted.
         :param proxies: (optional) The proxies dictionary to apply to the request.
+        :param tls_version: (optional) TLS version to use for the connection. Accepts values like ``'TLSv1.2'``, ``'TLSv1.3'``, etc.
+        :param ciphers: (optional) String of ciphers to use for the connection, in OpenSSL cipher list format.
         :rtype: requests.Response
         """
 
         try:
             conn = self.get_connection_with_tls_context(
-                request, verify, proxies=proxies, cert=cert
+                request, verify, proxies=proxies, cert=cert, tls_version=tls_version, ciphers=ciphers
             )
         except LocationValueError as e:
             raise InvalidURL(e, request=request)
