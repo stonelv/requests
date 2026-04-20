@@ -9,6 +9,7 @@ and maintain connections.
 import os.path
 import socket  # noqa: F401
 import ssl
+import threading
 import typing
 import warnings
 
@@ -76,9 +77,6 @@ DEFAULT_POOL_TIMEOUT = None
 # 定义合法的 TLS 版本值
 VALID_TLS_VERSIONS = ['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3']
 
-# SSLContext 缓存，键为 (tls_version, ciphers) 元组
-_ssl_context_cache = {}
-
 
 def validate_tls_version(tls_version: str) -> None:
     """验证 TLS 版本是否合法"""
@@ -91,8 +89,6 @@ def validate_tls_version(tls_version: str) -> None:
 
 def validate_ciphers(ciphers: str) -> None:
     """验证加密套件字符串是否合法"""
-    import ssl
-    
     if ciphers is not None:
         # 尝试设置加密套件，以验证其合法性
         try:
@@ -103,29 +99,69 @@ def validate_ciphers(ciphers: str) -> None:
             raise ValueError(f"Invalid ciphers string: {ciphers}. Error: {e}")
 
 
-def get_ssl_context(tls_version: str = None, ciphers: str = None) -> ssl.SSLContext:
+def _normalize_cert_key(cert):
+    """将 cert 参数转换为可哈希的形式"""
+    if cert is None:
+        return None
+    if isinstance(cert, (list, tuple)):
+        return tuple(cert)
+    return cert
+
+
+def _create_ssl_context(
+    verify: "bool | str",
+    cert: "typing.Tuple[str, str] | str | None",
+    tls_version: "str | None" = None,
+    ciphers: "str | None" = None,
+) -> ssl.SSLContext:
     """
-    获取 SSLContext，相同配置会复用相同的上下文。
+    创建一个完整的 SSLContext，包含所有必要的配置。
     
+    :param verify: verify 参数（True/False/CA 路径）
+    :param cert: cert 参数（None/路径/元组）
     :param tls_version: TLS 版本
     :param ciphers: 加密套件字符串
     :return: 配置好的 SSLContext
     """
-    import ssl
-    
-    # 生成缓存键
-    cache_key = (tls_version, ciphers)
-    
-    # 检查缓存
-    if cache_key in _ssl_context_cache:
-        return _ssl_context_cache[cache_key]
-    
-    # 创建新的 SSLContext
+    # 创建默认的 SSLContext
     context = ssl.create_default_context()
+    
+    # 处理 verify 参数
+    if verify is False:
+        # 禁用证书验证
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    else:
+        # 启用证书验证
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        
+        # 如果 verify 是字符串（CA 路径）
+        if isinstance(verify, str):
+            if os.path.isdir(verify):
+                context.load_verify_locations(capath=verify)
+            else:
+                context.load_verify_locations(cafile=verify)
+        else:
+            # 使用默认的 CA 证书
+            cert_loc = extract_zipped_paths(DEFAULT_CA_BUNDLE_PATH)
+            if cert_loc and os.path.exists(cert_loc):
+                if os.path.isdir(cert_loc):
+                    context.load_verify_locations(capath=cert_loc)
+                else:
+                    context.load_verify_locations(cafile=cert_loc)
+    
+    # 处理 cert 参数（客户端证书）
+    if cert:
+        if isinstance(cert, tuple) and len(cert) == 2:
+            # cert 是 (cert_file, key_file) 元组
+            context.load_cert_chain(certfile=cert[0], keyfile=cert[1])
+        else:
+            # cert 是包含证书和密钥的单个文件
+            context.load_cert_chain(certfile=cert)
     
     # 设置 TLS 版本
     if tls_version is not None:
-        # 根据字符串设置 TLS 版本
         if tls_version == 'TLSv1':
             context.min_version = ssl.TLSVersion.TLSv1
             context.max_version = ssl.TLSVersion.TLSv1
@@ -143,9 +179,6 @@ def get_ssl_context(tls_version: str = None, ciphers: str = None) -> ssl.SSLCont
     if ciphers is not None:
         context.set_ciphers(ciphers)
     
-    # 缓存 SSLContext
-    _ssl_context_cache[cache_key] = context
-    
     return context
 
 
@@ -156,6 +189,8 @@ def _urllib3_request_context(
     poolmanager: "PoolManager",
     tls_version: "str | None" = None,
     ciphers: "str | None" = None,
+    ssl_context_cache: "dict | None" = None,
+    ssl_context_lock: "threading.Lock | None" = None,
 ) -> "(typing.Dict[str, typing.Any], typing.Dict[str, typing.Any])":
     host_params = {}
     pool_kwargs = {}
@@ -167,28 +202,45 @@ def _urllib3_request_context(
     validate_tls_version(tls_version)
     validate_ciphers(ciphers)
 
-    cert_reqs = "CERT_REQUIRED"
-    if verify is False:
-        cert_reqs = "CERT_NONE"
-    elif isinstance(verify, str):
-        if not os.path.isdir(verify):
-            pool_kwargs["ca_certs"] = verify
+    # 如果没有指定 tls_version 或 ciphers，保持原有的行为
+    if tls_version is None and ciphers is None:
+        cert_reqs = "CERT_REQUIRED"
+        if verify is False:
+            cert_reqs = "CERT_NONE"
+        elif isinstance(verify, str):
+            if not os.path.isdir(verify):
+                pool_kwargs["ca_certs"] = verify
+            else:
+                pool_kwargs["ca_cert_dir"] = verify
+        pool_kwargs["cert_reqs"] = cert_reqs
+        if client_cert is not None:
+            if isinstance(client_cert, tuple) and len(client_cert) == 2:
+                pool_kwargs["cert_file"] = client_cert[0]
+                pool_kwargs["key_file"] = client_cert[1]
+            else:
+                pool_kwargs["cert_file"] = client_cert
+    else:
+        # 如果指定了 tls_version 或 ciphers，创建完整的 SSLContext
+        # 使用适配器级别的缓存（如果提供）
+        if ssl_context_cache is not None and ssl_context_lock is not None:
+            # 生成缓存键，包含所有相关参数
+            cache_key = (
+                verify,
+                _normalize_cert_key(client_cert),
+                tls_version,
+                ciphers,
+            )
+            
+            with ssl_context_lock:
+                if cache_key in ssl_context_cache:
+                    context = ssl_context_cache[cache_key]
+                else:
+                    context = _create_ssl_context(verify, client_cert, tls_version, ciphers)
+                    ssl_context_cache[cache_key] = context
         else:
-            pool_kwargs["ca_cert_dir"] = verify
-    pool_kwargs["cert_reqs"] = cert_reqs
-    if client_cert is not None:
-        if isinstance(client_cert, tuple) and len(client_cert) == 2:
-            pool_kwargs["cert_file"] = client_cert[0]
-            pool_kwargs["key_file"] = client_cert[1]
-        else:
-            # According to our docs, we allow users to specify just the client
-            # cert path
-            pool_kwargs["cert_file"] = client_cert
-
-    # 处理 TLS 版本和加密套件
-    if tls_version is not None or ciphers is not None:
-        # 获取或创建 SSLContext
-        context = get_ssl_context(tls_version, ciphers)
+            # 没有缓存，每次创建新的 SSLContext
+            context = _create_ssl_context(verify, client_cert, tls_version, ciphers)
+        
         pool_kwargs["ssl_context"] = context
     
     host_params = {
@@ -277,6 +329,10 @@ class HTTPAdapter(BaseAdapter):
             self.max_retries = Retry.from_int(max_retries)
         self.config = {}
         self.proxy_manager = {}
+        
+        # SSLContext 缓存和锁（适配器级别）
+        self._ssl_context_cache = {}
+        self._ssl_context_lock = threading.Lock()
 
         super().__init__()
 
@@ -515,7 +571,16 @@ class HTTPAdapter(BaseAdapter):
             portion of the Pool Key including scheme, hostname, and port. The
             second is a dictionary of SSLContext related parameters.
         """
-        return _urllib3_request_context(request, verify, cert, self.poolmanager, tls_version, ciphers)
+        return _urllib3_request_context(
+            request, 
+            verify, 
+            cert, 
+            self.poolmanager, 
+            tls_version, 
+            ciphers,
+            self._ssl_context_cache,
+            self._ssl_context_lock
+        )
 
     def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None, tls_version=None, ciphers=None):
         """Returns a urllib3 connection for the given request and TLS settings.
