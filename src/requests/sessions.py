@@ -95,15 +95,10 @@ def merge_hooks(request_hooks, session_hooks, dict_class=OrderedDict):
     This is necessary because when request_hooks == {'response': []}, the
     merge breaks Session hooks entirely.
     """
-    def has_any_hooks(hooks):
-        if hooks is None:
-            return False
-        return any(bool(v) for v in hooks.values())
-    
-    if session_hooks is None or not has_any_hooks(session_hooks):
+    if session_hooks is None or session_hooks.get("response") == []:
         return request_hooks
 
-    if request_hooks is None or not has_any_hooks(request_hooks):
+    if request_hooks is None or request_hooks.get("response") == []:
         return session_hooks
 
     return merge_setting(request_hooks, session_hooks, dict_class)
