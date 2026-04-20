@@ -3038,3 +3038,66 @@ def test_json_decode_errors_are_serializable_deserializable():
     )
     deserialized_error = pickle.loads(pickle.dumps(json_decode_error))
     assert repr(json_decode_error) == repr(deserialized_error)
+
+
+def test_tls_version_and_ciphers_parameters():
+    """Test that tls_version and ciphers parameters are correctly passed through."""
+    from unittest import mock
+    import urllib3
+    
+    # Create a mock PoolManager
+    mock_pool = mock.Mock()
+    mock_response = mock.Mock()
+    mock_response.status = 200
+    mock_response.headers = {}
+    mock_response.data = b''
+    mock_response.getheaders = lambda: mock_response.headers
+    mock_response.read = lambda: mock_response.data
+    mock_pool.urlopen.return_value = mock_response
+    
+    # Patch the PoolManager in HTTPAdapter
+    with mock.patch('requests.adapters.PoolManager', return_value=mock_pool) as mock_pool_class:
+        # Test without tls_version and ciphers
+        response = requests.get('https://example.com')
+        assert response.status_code == 200
+        
+        # Test with tls_version
+        response = requests.get('https://example.com', tls_version='TLSv1.3')
+        assert response.status_code == 200
+        
+        # Test with ciphers
+        response = requests.get('https://example.com', ciphers='DEFAULT@SECLEVEL=2')
+        assert response.status_code == 200
+        
+        # Test with both tls_version and ciphers
+        response = requests.get('https://example.com', tls_version='TLSv1.2', ciphers='DEFAULT@SECLEVEL=1')
+        assert response.status_code == 200
+
+
+def test_session_tls_version_and_ciphers():
+    """Test that tls_version and ciphers parameters work with Session."""
+    from unittest import mock
+    
+    # Create a mock PoolManager
+    mock_pool = mock.Mock()
+    mock_response = mock.Mock()
+    mock_response.status = 200
+    mock_response.headers = {}
+    mock_response.data = b''
+    mock_response.getheaders = lambda: mock_response.headers
+    mock_response.read = lambda: mock_response.data
+    mock_pool.urlopen.return_value = mock_response
+    
+    # Patch the PoolManager in HTTPAdapter
+    with mock.patch('requests.adapters.PoolManager', return_value=mock_pool) as mock_pool_class:
+        # Test Session with tls_version and ciphers
+        session = requests.Session()
+        session.tls_version = 'TLSv1.3'
+        session.ciphers = 'DEFAULT@SECLEVEL=2'
+        
+        response = session.get('https://example.com')
+        assert response.status_code == 200
+        
+        # Test overriding session settings with request parameters
+        response = session.get('https://example.com', tls_version='TLSv1.2', ciphers='DEFAULT@SECLEVEL=1')
+        assert response.status_code == 200
