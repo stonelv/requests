@@ -731,7 +731,7 @@ class Session(SessionRedirectMixin):
             start = preferred_clock()
 
             # Send the request
-            r = adapter.send(request, **kwargs)
+            r = adapter.send(request, metrics=metrics, hooks=hooks, **kwargs)
 
             # Total elapsed time of the request (approximately)
             elapsed = preferred_clock() - start

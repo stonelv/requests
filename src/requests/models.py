@@ -6,6 +6,7 @@ This module contains the primary objects that power Requests.
 """
 
 import datetime
+import typing
 
 # Import encoding now, to avoid implicit import later.
 # Implicit import within threads may cause LookupError when standard library is in a ZIP,
@@ -79,6 +80,9 @@ REDIRECT_STATI = (
 DEFAULT_REDIRECT_LIMIT = 30
 CONTENT_CHUNK_SIZE = 10 * 1024
 ITER_CHUNK_SIZE = 512
+
+if typing.TYPE_CHECKING:
+    from .observability import RequestMetrics
 
 
 class RequestEncodingMixin:
@@ -704,12 +708,15 @@ class Response:
         self.request = None
 
     @property
-    def request_id(self) -> str:
+    def request_id(self) -> typing.Optional[str]:
         """Unique identifier for this request.
         
         Returns the request ID generated for this request lifecycle.
-        If no metrics are available (e.g., in older code paths), returns None.
+        If no metrics are available (e.g., in older code paths, or when
+        the Response object was created directly rather than through a
+        request), returns None.
         
+        :return: The request ID string, or None if not available.
         :rtype: str or None
         """
         if self._metrics is not None:
@@ -720,6 +727,10 @@ class Response:
     def redirect_count(self) -> int:
         """Number of redirects followed during this request.
         
+        If metrics are available, returns the count from metrics.
+        Otherwise, falls back to the length of `history`.
+        
+        :return: Number of redirects.
         :rtype: int
         """
         if self._metrics is not None:
@@ -730,6 +741,11 @@ class Response:
     def retry_count(self) -> int:
         """Number of retries attempted during this request.
         
+        Note: This count is only populated when the request is made through
+        a Session with observability tracking enabled. Directly created
+        Response objects will always return 0.
+        
+        :return: Number of retries.
         :rtype: int
         """
         if self._metrics is not None:
@@ -742,8 +758,9 @@ class Response:
         
         A request is considered successful if:
         - It completed without exception
-        - The status code is 2xx or 3xx (non-error)
+        - The status code is 2xx or 3xx (non-error status)
         
+        :return: True if the request was successful, False otherwise.
         :rtype: bool
         """
         if self._metrics is not None:
@@ -751,18 +768,23 @@ class Response:
         return self.status_code is not None and 200 <= self.status_code < 400
 
     @property
-    def metrics(self):
+    def metrics(self) -> typing.Optional["RequestMetrics"]:
         """Full metrics object for this request.
         
         Returns the RequestMetrics object containing detailed metrics
-        about this request lifecycle. Can be None if metrics are not
-        available (e.g., in older code paths or direct Response creation).
+        about this request lifecycle, including timing information,
+        redirect counts, retry counts, and exception details.
         
+        Can be None if metrics are not available (e.g., in older code
+        paths, or when the Response object was created directly rather
+        than through a request).
+        
+        :return: The RequestMetrics object, or None if not available.
         :rtype: RequestMetrics or None
         """
         return self._metrics
 
-    def get_metrics_dict(self) -> dict:
+    def get_metrics_dict(self) -> typing.Dict[str, typing.Any]:
         """Get metrics as a dictionary for logging/serialization.
         
         Returns a dictionary with request_id, method, url, final_url,
