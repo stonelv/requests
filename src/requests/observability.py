@@ -114,6 +114,10 @@ class RequestMetrics:
     def to_dict(self) -> Dict[str, Any]:
         """Convert metrics to a dictionary for logging/serialization.
         
+        Note: This dictionary includes both `retry_exhausted_count` and
+        the legacy `retry_count` key (for backward compatibility). Both
+        keys have the same value.
+        
         :return: A dictionary representation of the metrics.
         """
         return {
@@ -126,6 +130,7 @@ class RequestMetrics:
             "elapsed_seconds": self.elapsed.total_seconds(),
             "redirect_count": self.redirect_count,
             "retry_exhausted_count": self.retry_exhausted_count,
+            "retry_count": self.retry_exhausted_count,  # Legacy key for backward compatibility
             "final_status": self.final_status,
             "is_success": self.is_success,
             "exception_type": type(self.exception).__name__ if self.exception else None,

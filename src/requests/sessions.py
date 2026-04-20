@@ -95,10 +95,15 @@ def merge_hooks(request_hooks, session_hooks, dict_class=OrderedDict):
     This is necessary because when request_hooks == {'response': []}, the
     merge breaks Session hooks entirely.
     """
-    if session_hooks is None or session_hooks.get("response") == []:
+    def has_any_hooks(hooks):
+        if hooks is None:
+            return False
+        return any(bool(v) for v in hooks.values())
+    
+    if session_hooks is None or not has_any_hooks(session_hooks):
         return request_hooks
 
-    if request_hooks is None or request_hooks.get("response") == []:
+    if request_hooks is None or not has_any_hooks(request_hooks):
         return session_hooks
 
     return merge_setting(request_hooks, session_hooks, dict_class)
@@ -286,6 +291,7 @@ class SessionRedirectMixin:
                     proxies=proxies,
                     allow_redirects=False,
                     metrics=metrics,
+                    _is_redirect=True,
                     **adapter_kwargs,
                 )
 
@@ -712,15 +718,20 @@ class Session(SessionRedirectMixin):
         hooks = request.hooks
         
         # Get or create metrics for observability
+        # _is_redirect is an internal flag to distinguish between:
+        # - User-initiated calls (_is_redirect=False, default)
+        # - Internal redirect calls (_is_redirect=True)
+        is_redirect = kwargs.pop("_is_redirect", False)
         metrics = kwargs.pop("metrics", None)
-        is_top_level = metrics is None
         
-        if is_top_level:
-            metrics = RequestMetrics(
-                method=request.method,
-                url=request.url,
-            )
-            metrics.start()
+        # User-initiated call (not a redirect): create metrics if needed, trigger hooks
+        if not is_redirect:
+            if metrics is None:
+                metrics = RequestMetrics(
+                    method=request.method,
+                    url=request.url,
+                )
+                metrics.start()
             dispatch_hook("request_start", hooks, request, metrics=metrics)
 
         try:
@@ -777,7 +788,7 @@ class Session(SessionRedirectMixin):
                 r.content
 
             # Update metrics with final status
-            if is_top_level:
+            if not is_redirect:
                 metrics.final_url = r.url
                 metrics.end(status=r.status_code)
                 end_data = {
@@ -794,9 +805,9 @@ class Session(SessionRedirectMixin):
 
         except Exception as e:
             # Handle errors for observability
-            if is_top_level and metrics is not None:
+            if not is_redirect and metrics is not None:
                 metrics.end(exception=e)
-                dispatch_hook("error", hooks, e)
+                dispatch_hook("error", hooks, e, metrics=metrics)
                 end_data = {
                     "response": None,
                     "exception": e,
