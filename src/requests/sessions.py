@@ -28,6 +28,12 @@ from .exceptions import (
     TooManyRedirects,
 )
 from .hooks import default_hooks, dispatch_hook
+from .middleware import (
+    default_middleware,
+    dispatch_request_middleware,
+    dispatch_response_middleware,
+    merge_middleware,
+)
 
 # formerly defined here, reexposed here for backward compatibility
 from .models import (  # noqa: F401
@@ -385,6 +391,7 @@ class Session(SessionRedirectMixin):
         "stream",
         "trust_env",
         "max_redirects",
+        "middleware",
     ]
 
     def __init__(self):
@@ -447,6 +454,10 @@ class Session(SessionRedirectMixin):
         self.adapters = OrderedDict()
         self.mount("https://", HTTPAdapter())
         self.mount("http://", HTTPAdapter())
+
+        #: Middleware list. Middleware can modify PreparedRequest before
+        #: sending and Response after receiving.
+        self.middleware = default_middleware()
 
     def __enter__(self):
         return self
@@ -515,6 +526,7 @@ class Session(SessionRedirectMixin):
         verify=None,
         cert=None,
         json=None,
+        middleware=None,
     ):
         """Constructs a :class:`Request <Request>`, prepares it and sends it.
         Returns :class:`Response <Response>` object.
@@ -557,6 +569,9 @@ class Session(SessionRedirectMixin):
             may be useful during local development or testing.
         :param cert: (optional) if String, path to ssl client cert file (.pem).
             If Tuple, ('cert', 'key') pair.
+        :param middleware: (optional) List of middleware to apply to this request.
+            These middleware run after session-level middleware for requests,
+            and before session-level middleware for responses.
         :rtype: requests.Response
         """
         # Create the Request.
@@ -584,6 +599,7 @@ class Session(SessionRedirectMixin):
         send_kwargs = {
             "timeout": timeout,
             "allow_redirects": allow_redirects,
+            "middleware": middleware,
         }
         send_kwargs.update(settings)
         resp = self.send(prep, **send_kwargs)
@@ -688,10 +704,20 @@ class Session(SessionRedirectMixin):
         if isinstance(request, Request):
             raise ValueError("You can only send PreparedRequests.")
 
+        # Extract middleware from kwargs
+        request_middleware = kwargs.pop("middleware", None)
+
+        # Merge session-level and request-level middleware
+        # Session-level runs first (outer layer), request-level runs after (inner layer)
+        merged_middleware = merge_middleware(request_middleware, self.middleware)
+
         # Set up variables needed for resolve_redirects and dispatching of hooks
         allow_redirects = kwargs.pop("allow_redirects", True)
         stream = kwargs.get("stream")
         hooks = request.hooks
+
+        # Apply request middleware before sending
+        request = dispatch_request_middleware(merged_middleware, request, **kwargs)
 
         # Get the appropriate adapter to use
         adapter = self.get_adapter(url=request.url)
@@ -744,6 +770,9 @@ class Session(SessionRedirectMixin):
 
         if not stream:
             r.content
+
+        # Apply response middleware (in reverse order to create onion effect)
+        r = dispatch_response_middleware(merged_middleware, r, **kwargs)
 
         return r
 
