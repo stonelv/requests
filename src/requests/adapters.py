@@ -609,8 +609,7 @@ class HTTPAdapter(BaseAdapter):
         return headers
 
     def send(
-        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None,
-        metrics=None, hooks=None
+        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None, **kwargs
     ):
         """Sends PreparedRequest object. Returns Response object.
 
@@ -625,10 +624,12 @@ class HTTPAdapter(BaseAdapter):
             must be a path to a CA bundle to use
         :param cert: (optional) Any user-provided SSL certificate to be trusted.
         :param proxies: (optional) The proxies dictionary to apply to the request.
-        :param metrics: (optional) RequestMetrics object for tracking retry count.
-        :param hooks: (optional) Hooks dictionary for triggering retry events.
+        :param metrics: (optional) RequestMetrics object for tracking retry exhausted count.
+        :param hooks: (optional) Hooks dictionary for triggering retries_exhausted events.
         :rtype: requests.Response
         """
+        metrics = kwargs.pop('metrics', None)
+        hooks = kwargs.pop('hooks', None)
 
         try:
             conn = self.get_connection_with_tls_context(

@@ -755,6 +755,21 @@ class Response:
         if self._metrics is not None:
             return self._metrics.retry_exhausted_count
         return 0
+    
+    @property
+    def retry_count(self) -> int:
+        """Number of exhausted retries during this request.
+        
+        Alias for retry_exhausted_count. Kept for backward compatibility.
+        
+        Note: Due to urllib3's internal design, this is only populated when
+        retries are exhausted (i.e., when the request fails with
+        RetryError/ConnectionError). If retries succeed, this will be 0.
+        
+        :return: Number of exhausted retries, or 0 if not applicable.
+        :rtype: int
+        """
+        return self.retry_exhausted_count
 
     @property
     def is_success(self) -> bool:
@@ -792,8 +807,11 @@ class Response:
         """Get metrics as a dictionary for logging/serialization.
         
         Returns a dictionary with request_id, method, url, final_url,
-        elapsed_seconds, redirect_count, retry_exhausted_count, final_status,
-        and is_success.
+        elapsed_seconds, redirect_count, retry_exhausted_count, retry_count
+        (legacy), final_status, and is_success.
+        
+        Note: Both `retry_exhausted_count` and `retry_count` are included
+        for backward compatibility. They have the same value.
         
         :rtype: dict
         """
@@ -809,6 +827,7 @@ class Response:
             "elapsed_seconds": self.elapsed.total_seconds(),
             "redirect_count": len(self.history) if self.history else 0,
             "retry_exhausted_count": 0,
+            "retry_count": 0,  # Legacy key for backward compatibility
             "final_status": self.status_code,
             "is_success": self.is_success,
             "exception_type": None,

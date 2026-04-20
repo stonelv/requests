@@ -386,6 +386,20 @@ class TestResponseObservabilityAttributes:
         
         assert response.retry_exhausted_count == 3
     
+    def test_response_retry_count_backward_compat(self):
+        """Test retry_count alias works (backward compatibility)."""
+        response = Response()
+        response._metrics = RequestMetrics()
+        response._metrics.retry_exhausted_count = 5
+        
+        assert response.retry_count == 5
+        assert response.retry_count == response.retry_exhausted_count
+    
+    def test_response_retry_count_without_metrics(self):
+        """Test retry_count returns 0 when no metrics."""
+        response = Response()
+        assert response.retry_count == 0
+    
     def test_response_is_success_without_metrics(self):
         """Test is_success without metrics uses status_code."""
         response = Response()
@@ -463,6 +477,56 @@ class TestResponseObservabilityAttributes:
         assert metrics_dict['redirect_count'] == 1
         assert metrics_dict['retry_exhausted_count'] == 2
         assert metrics_dict['is_success'] is True
+    
+    def test_get_metrics_dict_legacy_retry_count_key(self):
+        """Test that get_metrics_dict includes legacy 'retry_count' key."""
+        response = Response()
+        metrics = RequestMetrics()
+        metrics.retry_exhausted_count = 3
+        response._metrics = metrics
+        
+        metrics_dict = response.get_metrics_dict()
+        
+        assert 'retry_exhausted_count' in metrics_dict
+        assert 'retry_count' in metrics_dict
+        assert metrics_dict['retry_exhausted_count'] == 3
+        assert metrics_dict['retry_count'] == 3
+        assert metrics_dict['retry_count'] == metrics_dict['retry_exhausted_count']
+    
+    def test_direct_response_get_metrics_dict_legacy_key(self):
+        """Test that direct Response get_metrics_dict includes legacy key."""
+        response = Response()
+        response.status_code = 200
+        
+        metrics_dict = response.get_metrics_dict()
+        
+        assert 'retry_exhausted_count' in metrics_dict
+        assert 'retry_count' in metrics_dict
+        assert metrics_dict['retry_count'] == 0
+        assert metrics_dict['retry_count'] == metrics_dict['retry_exhausted_count']
+
+
+class TestHTTPAdapterSendSignature:
+    """Test HTTPAdapter.send signature compatibility with custom adapters."""
+    
+    def test_httpadapter_send_accepts_original_signature(self):
+        """Test that HTTPAdapter.send still works with original signature."""
+        from requests.adapters import HTTPAdapter
+        
+        adapter = HTTPAdapter()
+        
+        inspect = __import__('inspect')
+        sig = inspect.signature(adapter.send)
+        params = list(sig.parameters.keys())
+        
+        assert 'request' in params
+        assert 'stream' in params
+        assert 'timeout' in params
+        assert 'verify' in params
+        assert 'cert' in params
+        assert 'proxies' in params
+        assert 'metrics' not in params
+        assert 'hooks' not in params
 
 
 class TestCustomMetrics:
