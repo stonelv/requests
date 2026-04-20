@@ -177,7 +177,15 @@ from .exceptions import (
 from .models import PreparedRequest, Request, Response
 from .sessions import Session, session
 from .status_codes import codes
-from .middleware import BaseMiddleware, MiddlewareException
+from .middleware import (
+    BaseMiddleware,
+    MiddlewareException,
+    MiddlewareStage,
+    RequestMiddleware,
+    ResponseMiddleware,
+    request_middleware,
+    response_middleware,
+)
 
 logging.getLogger(__name__).addHandler(NullHandler())
 
