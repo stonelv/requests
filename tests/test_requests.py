@@ -3074,61 +3074,85 @@ def test_ciphers_validation():
     assert 'Invalid ciphers string' in str(excinfo.value)
 
 
-def test_ssl_context_caching():
-    """Test that SSLContext is cached and reused for same configuration."""
-    import ssl
-    from requests.adapters import get_ssl_context, _ssl_context_cache
+def test_normalize_cert_key():
+    """Test that _normalize_cert_key correctly converts cert to hashable form."""
+    from requests.adapters import _normalize_cert_key
     
-    # Clear cache before test
-    _ssl_context_cache.clear()
+    # Test None
+    assert _normalize_cert_key(None) is None
     
-    # Test that same configuration returns same SSLContext
-    context1 = get_ssl_context(tls_version='TLSv1.2', ciphers='DEFAULT')
-    context2 = get_ssl_context(tls_version='TLSv1.2', ciphers='DEFAULT')
+    # Test string
+    assert _normalize_cert_key('/path/to/cert.pem') == '/path/to/cert.pem'
     
-    assert context1 is context2
+    # Test tuple
+    assert _normalize_cert_key(('/path/to/cert.pem', '/path/to/key.pem')) == ('/path/to/cert.pem', '/path/to/key.pem')
     
-    # Test that different configuration returns different SSLContext
-    context3 = get_ssl_context(tls_version='TLSv1.3', ciphers='DEFAULT')
-    
-    assert context3 is not context1
-    
-    # Test that SSLContext is properly configured
-    context_tls12 = get_ssl_context(tls_version='TLSv1.2')
-    assert context_tls12.min_version == ssl.TLSVersion.TLSv1_2
-    assert context_tls12.max_version == ssl.TLSVersion.TLSv1_2
-    
-    context_tls13 = get_ssl_context(tls_version='TLSv1.3')
-    assert context_tls13.min_version == ssl.TLSVersion.TLSv1_3
-    assert context_tls13.max_version == ssl.TLSVersion.TLSv1_3
+    # Test list (should be converted to tuple)
+    assert _normalize_cert_key(['/path/to/cert.pem', '/path/to/key.pem']) == ('/path/to/cert.pem', '/path/to/key.pem')
 
 
-def test_ssl_context_ciphers_setting():
-    """Test that ciphers are correctly set in SSLContext."""
+def test_create_ssl_context_verify_true():
+    """Test _create_ssl_context with verify=True."""
     import ssl
-    from requests.adapters import get_ssl_context, _ssl_context_cache
+    from requests.adapters import _create_ssl_context
     
-    # Clear cache before test
-    _ssl_context_cache.clear()
+    # Test with verify=True
+    context = _create_ssl_context(verify=True, cert=None)
     
-    # Test that ciphers are set in SSLContext
+    # Verify that SSLContext is created with correct settings
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+def test_create_ssl_context_verify_false():
+    """Test _create_ssl_context with verify=False."""
+    import ssl
+    from requests.adapters import _create_ssl_context
+    
+    # Test with verify=False
+    context = _create_ssl_context(verify=False, cert=None)
+    
+    # Verify that SSLContext is created with correct settings
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_NONE
+    assert context.check_hostname is False
+
+
+def test_create_ssl_context_tls_version():
+    """Test _create_ssl_context with tls_version."""
+    import ssl
+    from requests.adapters import _create_ssl_context
+    
+    # Test with TLSv1.2
+    context = _create_ssl_context(verify=True, cert=None, tls_version='TLSv1.2')
+    assert context.min_version == ssl.TLSVersion.TLSv1_2
+    assert context.max_version == ssl.TLSVersion.TLSv1_2
+    
+    # Test with TLSv1.3
+    context = _create_ssl_context(verify=True, cert=None, tls_version='TLSv1.3')
+    assert context.min_version == ssl.TLSVersion.TLSv1_3
+    assert context.max_version == ssl.TLSVersion.TLSv1_3
+
+
+def test_create_ssl_context_ciphers():
+    """Test _create_ssl_context with ciphers."""
+    import ssl
+    from requests.adapters import _create_ssl_context
+    
+    # Test with ciphers
     ciphers_str = 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256'
-    context = get_ssl_context(ciphers=ciphers_str)
+    context = _create_ssl_context(verify=True, cert=None, ciphers=ciphers_str)
     
-    # Verify that the context was created with the correct ciphers
-    # Note: We can't directly check the ciphers string, but we can verify it's not the default
-    assert context is not None
+    # Verify that SSLContext is created
     assert isinstance(context, ssl.SSLContext)
 
 
-def test_no_tls_params_behavior():
-    """Test that behavior is unchanged when tls_version and ciphers are not provided."""
+def test_urllib3_request_context_no_tls_params():
+    """Test that _urllib3_request_context behavior is unchanged when no TLS params are provided."""
     from unittest import mock
     import ssl
-    from requests.adapters import _urllib3_request_context, _ssl_context_cache
-    
-    # Clear cache before test
-    _ssl_context_cache.clear()
+    from requests.adapters import _urllib3_request_context
     
     # Create a mock PreparedRequest
     mock_request = mock.Mock()
@@ -3137,7 +3161,7 @@ def test_no_tls_params_behavior():
     # Create a mock PoolManager
     mock_poolmanager = mock.Mock()
     
-    # Test without tls_version and ciphers
+    # Test with verify=True, no TLS params
     host_params, pool_kwargs = _urllib3_request_context(
         request=mock_request,
         verify=True,
@@ -3147,19 +3171,30 @@ def test_no_tls_params_behavior():
         ciphers=None
     )
     
-    # Verify that ssl_context is not in pool_kwargs when no TLS params are provided
+    # Verify that ssl_context is NOT in pool_kwargs (unchanged behavior)
     assert 'ssl_context' not in pool_kwargs
-    assert len(_ssl_context_cache) == 0  # No SSLContext should be created
+    assert pool_kwargs['cert_reqs'] == 'CERT_REQUIRED'
+    
+    # Test with verify=False, no TLS params
+    host_params, pool_kwargs = _urllib3_request_context(
+        request=mock_request,
+        verify=False,
+        client_cert=None,
+        poolmanager=mock_poolmanager,
+        tls_version=None,
+        ciphers=None
+    )
+    
+    # Verify that ssl_context is NOT in pool_kwargs (unchanged behavior)
+    assert 'ssl_context' not in pool_kwargs
+    assert pool_kwargs['cert_reqs'] == 'CERT_NONE'
 
 
-def test_tls_params_in_pool_kwargs():
-    """Test that tls_version and ciphers are correctly passed through to pool_kwargs."""
+def test_urllib3_request_context_with_tls_params():
+    """Test that _urllib3_request_context creates SSLContext when TLS params are provided."""
     from unittest import mock
     import ssl
-    from requests.adapters import _urllib3_request_context, _ssl_context_cache
-    
-    # Clear cache before test
-    _ssl_context_cache.clear()
+    from requests.adapters import _urllib3_request_context
     
     # Create a mock PreparedRequest
     mock_request = mock.Mock()
@@ -3178,39 +3213,176 @@ def test_tls_params_in_pool_kwargs():
         ciphers=None
     )
     
-    # Verify that ssl_context is in pool_kwargs
+    # Verify that ssl_context IS in pool_kwargs
     assert 'ssl_context' in pool_kwargs
     assert isinstance(pool_kwargs['ssl_context'], ssl.SSLContext)
     assert pool_kwargs['ssl_context'].min_version == ssl.TLSVersion.TLSv1_2
     
-    # Test with ciphers
+    # Test with verify=False and tls_version
     host_params, pool_kwargs = _urllib3_request_context(
         request=mock_request,
-        verify=True,
-        client_cert=None,
-        poolmanager=mock_poolmanager,
-        tls_version=None,
-        ciphers='DEFAULT@SECLEVEL=2'
-    )
-    
-    # Verify that ssl_context is in pool_kwargs
-    assert 'ssl_context' in pool_kwargs
-    assert isinstance(pool_kwargs['ssl_context'], ssl.SSLContext)
-    
-    # Test with both tls_version and ciphers
-    host_params, pool_kwargs = _urllib3_request_context(
-        request=mock_request,
-        verify=True,
+        verify=False,
         client_cert=None,
         poolmanager=mock_poolmanager,
         tls_version='TLSv1.3',
-        ciphers='DEFAULT@SECLEVEL=1'
+        ciphers=None
     )
     
-    # Verify that ssl_context is in pool_kwargs
+    # Verify that ssl_context IS in pool_kwargs with correct settings
     assert 'ssl_context' in pool_kwargs
     assert isinstance(pool_kwargs['ssl_context'], ssl.SSLContext)
     assert pool_kwargs['ssl_context'].min_version == ssl.TLSVersion.TLSv1_3
+    assert pool_kwargs['ssl_context'].verify_mode == ssl.CERT_NONE
+    assert pool_kwargs['ssl_context'].check_hostname is False
+
+
+def test_httpadapter_ssl_context_cache():
+    """Test that HTTPAdapter has SSLContext cache and lock."""
+    from requests.adapters import HTTPAdapter
+    import threading
+    
+    # Create an HTTPAdapter
+    adapter = HTTPAdapter()
+    
+    # Verify that adapter has _ssl_context_cache and _ssl_context_lock
+    assert hasattr(adapter, '_ssl_context_cache')
+    assert hasattr(adapter, '_ssl_context_lock')
+    assert isinstance(adapter._ssl_context_cache, dict)
+    # Verify that _ssl_context_lock is a lock-like object
+    assert hasattr(adapter._ssl_context_lock, 'acquire')
+    assert hasattr(adapter._ssl_context_lock, 'release')
+
+
+def test_httpadapter_ssl_context_caching():
+    """Test that HTTPAdapter caches SSLContext for same configuration."""
+    from unittest import mock
+    import ssl
+    from requests.adapters import HTTPAdapter
+    
+    # Create an HTTPAdapter
+    adapter = HTTPAdapter()
+    
+    # Clear cache
+    adapter._ssl_context_cache.clear()
+    
+    # Create a mock PreparedRequest
+    mock_request = mock.Mock()
+    mock_request.url = 'https://example.com'
+    
+    # Get connection pool key attributes twice with same config
+    host_params1, pool_kwargs1 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=True,
+        cert=None,
+        tls_version='TLSv1.2',
+        ciphers='DEFAULT'
+    )
+    
+    host_params2, pool_kwargs2 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=True,
+        cert=None,
+        tls_version='TLSv1.2',
+        ciphers='DEFAULT'
+    )
+    
+    # Verify that same SSLContext is returned
+    assert pool_kwargs1['ssl_context'] is pool_kwargs2['ssl_context']
+    assert len(adapter._ssl_context_cache) == 1
+    
+    # Get connection pool key attributes with different config
+    host_params3, pool_kwargs3 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=True,
+        cert=None,
+        tls_version='TLSv1.3',
+        ciphers='DEFAULT'
+    )
+    
+    # Verify that different SSLContext is returned
+    assert pool_kwargs3['ssl_context'] is not pool_kwargs1['ssl_context']
+    assert len(adapter._ssl_context_cache) == 2
+
+
+def test_httpadapter_different_verify_configs():
+    """Test that different verify configurations create different SSLContexts."""
+    from unittest import mock
+    import ssl
+    from requests.adapters import HTTPAdapter
+    
+    # Create an HTTPAdapter
+    adapter = HTTPAdapter()
+    
+    # Clear cache
+    adapter._ssl_context_cache.clear()
+    
+    # Create a mock PreparedRequest
+    mock_request = mock.Mock()
+    mock_request.url = 'https://example.com'
+    
+    # Test with verify=True
+    host_params1, pool_kwargs1 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=True,
+        cert=None,
+        tls_version='TLSv1.2',
+        ciphers=None
+    )
+    
+    # Test with verify=False
+    host_params2, pool_kwargs2 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=False,
+        cert=None,
+        tls_version='TLSv1.2',
+        ciphers=None
+    )
+    
+    # Verify that different SSLContext is returned
+    assert pool_kwargs1['ssl_context'] is not pool_kwargs2['ssl_context']
+    assert pool_kwargs1['ssl_context'].verify_mode == ssl.CERT_REQUIRED
+    assert pool_kwargs2['ssl_context'].verify_mode == ssl.CERT_NONE
+    assert len(adapter._ssl_context_cache) == 2
+
+
+def test_httpadapter_with_cert():
+    """Test that HTTPAdapter correctly handles cert parameter."""
+    from unittest import mock
+    import ssl
+    from requests.adapters import HTTPAdapter
+    
+    # Create an HTTPAdapter
+    adapter = HTTPAdapter()
+    
+    # Clear cache
+    adapter._ssl_context_cache.clear()
+    
+    # Create a mock PreparedRequest
+    mock_request = mock.Mock()
+    mock_request.url = 'https://example.com'
+    
+    # Test without cert
+    host_params1, pool_kwargs1 = adapter.build_connection_pool_key_attributes(
+        request=mock_request,
+        verify=True,
+        cert=None,
+        tls_version='TLSv1.2',
+        ciphers=None
+    )
+    
+    # Test with cert tuple (we mock the load_cert_chain method to avoid FileNotFoundError)
+    with mock.patch('ssl.SSLContext.load_cert_chain'):
+        host_params2, pool_kwargs2 = adapter.build_connection_pool_key_attributes(
+            request=mock_request,
+            verify=True,
+            cert=('/path/to/cert.pem', '/path/to/key.pem'),
+            tls_version='TLSv1.2',
+            ciphers=None
+        )
+        
+        # Verify that different SSLContext is returned
+        assert pool_kwargs1['ssl_context'] is not pool_kwargs2['ssl_context']
+        assert len(adapter._ssl_context_cache) == 2
 
 
 def test_invalid_tls_version_raises_error():
@@ -3263,10 +3435,6 @@ def test_session_tls_version_and_ciphers():
     """Test that tls_version and ciphers parameters work with Session."""
     from unittest import mock
     import ssl
-    from requests.adapters import _ssl_context_cache
-    
-    # Clear cache before test
-    _ssl_context_cache.clear()
     
     # Create a mock PoolManager
     mock_pool = mock.Mock()
@@ -3288,12 +3456,85 @@ def test_session_tls_version_and_ciphers():
         response = session.get('https://example.com')
         assert response.status_code == 200
         
-        # Verify that SSLContext was created
-        assert len(_ssl_context_cache) > 0
+        # Verify that SSLContext was created in adapter's cache
+        adapter = session.get_adapter('https://example.com')
+        assert len(adapter._ssl_context_cache) > 0
         
         # Test overriding session settings with request parameters
         response = session.get('https://example.com', tls_version='TLSv1.2', ciphers='DEFAULT@SECLEVEL=1')
         assert response.status_code == 200
         
         # Verify that different SSLContext was created for different params
-        assert len(_ssl_context_cache) > 1
+        assert len(adapter._ssl_context_cache) > 1
+
+
+def test_no_tls_params_unchanged_behavior():
+    """Test that behavior is completely unchanged when no TLS params are provided."""
+    from unittest import mock
+    import ssl
+    from requests.adapters import _urllib3_request_context
+    
+    # Create a mock PreparedRequest
+    mock_request = mock.Mock()
+    mock_request.url = 'https://example.com'
+    
+    # Create a mock PoolManager
+    mock_poolmanager = mock.Mock()
+    
+    # Test 1: verify=True, no TLS params
+    host_params, pool_kwargs = _urllib3_request_context(
+        request=mock_request,
+        verify=True,
+        client_cert=None,
+        poolmanager=mock_poolmanager,
+        tls_version=None,
+        ciphers=None
+    )
+    
+    # Verify behavior is unchanged: ssl_context should NOT be in pool_kwargs
+    assert 'ssl_context' not in pool_kwargs
+    assert pool_kwargs['cert_reqs'] == 'CERT_REQUIRED'
+    
+    # Test 2: verify=False, no TLS params
+    host_params, pool_kwargs = _urllib3_request_context(
+        request=mock_request,
+        verify=False,
+        client_cert=None,
+        poolmanager=mock_poolmanager,
+        tls_version=None,
+        ciphers=None
+    )
+    
+    # Verify behavior is unchanged: ssl_context should NOT be in pool_kwargs
+    assert 'ssl_context' not in pool_kwargs
+    assert pool_kwargs['cert_reqs'] == 'CERT_NONE'
+    
+    # Test 3: verify=CA path (string), no TLS params
+    host_params, pool_kwargs = _urllib3_request_context(
+        request=mock_request,
+        verify='/path/to/ca.pem',
+        client_cert=None,
+        poolmanager=mock_poolmanager,
+        tls_version=None,
+        ciphers=None
+    )
+    
+    # Verify behavior is unchanged: ssl_context should NOT be in pool_kwargs
+    assert 'ssl_context' not in pool_kwargs
+    assert pool_kwargs['cert_reqs'] == 'CERT_REQUIRED'
+    assert pool_kwargs['ca_certs'] == '/path/to/ca.pem'
+    
+    # Test 4: with cert, no TLS params
+    host_params, pool_kwargs = _urllib3_request_context(
+        request=mock_request,
+        verify=True,
+        client_cert=('/path/to/cert.pem', '/path/to/key.pem'),
+        poolmanager=mock_poolmanager,
+        tls_version=None,
+        ciphers=None
+    )
+    
+    # Verify behavior is unchanged: ssl_context should NOT be in pool_kwargs
+    assert 'ssl_context' not in pool_kwargs
+    assert pool_kwargs['cert_file'] == '/path/to/cert.pem'
+    assert pool_kwargs['key_file'] == '/path/to/key.pem'
