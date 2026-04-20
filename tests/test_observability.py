@@ -24,7 +24,7 @@ from requests import (
 )
 from requests.hooks import (
     HOOKS, OBSERVABILITY_HOOKS, default_hooks, dispatch_hook,
-    RequestWarning
+    ObservabilityHookWarning
 )
 from requests.models import Response as ResponseModel
 
@@ -45,7 +45,6 @@ class TestBackwardCompatibility:
         """Test that default_hooks still includes 'response' and new hooks."""
         hooks = default_hooks()
         assert 'response' in hooks
-        # New hooks should also be present
         for hook_name in HOOKS:
             assert hook_name in hooks
             assert hooks[hook_name] == []
@@ -60,8 +59,8 @@ class TestRequestMetrics:
         req_id2 = generate_request_id()
         
         assert isinstance(req_id1, str)
-        assert len(req_id1) == 36  # UUID4 format
-        assert req_id1 != req_id2  # Should be unique
+        assert len(req_id1) == 36
+        assert req_id1 != req_id2
     
     def test_request_metrics_defaults(self):
         """Test default values of RequestMetrics."""
@@ -74,7 +73,7 @@ class TestRequestMetrics:
         assert metrics.start_time is None
         assert metrics.end_time is None
         assert metrics.redirect_count == 0
-        assert metrics.retry_count == 0
+        assert metrics.retry_exhausted_count == 0
         assert metrics.final_status is None
         assert metrics.exception is None
         assert isinstance(metrics.extra, dict)
@@ -123,7 +122,7 @@ class TestRequestMetrics:
         metrics = RequestMetrics()
         
         assert metrics.redirect_count == 0
-        assert metrics.retry_count == 0
+        assert metrics.retry_exhausted_count == 0
         
         metrics.increment_redirect()
         assert metrics.redirect_count == 1
@@ -131,12 +130,11 @@ class TestRequestMetrics:
         metrics.increment_redirect()
         assert metrics.redirect_count == 2
         
-        metrics.increment_retry()
-        assert metrics.retry_count == 1
+        metrics.retry_exhausted_count = 3
+        assert metrics.retry_exhausted_count == 3
     
     def test_request_metrics_is_success(self):
         """Test is_success property."""
-        # Success cases
         metrics = RequestMetrics()
         metrics.end(status=200)
         assert metrics.is_success is True
@@ -145,7 +143,6 @@ class TestRequestMetrics:
         metrics2.end(status=301)
         assert metrics2.is_success is True
         
-        # Failure cases
         metrics3 = RequestMetrics()
         metrics3.end(status=404)
         assert metrics3.is_success is False
@@ -159,7 +156,7 @@ class TestRequestMetrics:
         assert metrics5.is_success is False
         
         metrics6 = RequestMetrics()
-        assert metrics6.is_success is False  # No status set
+        assert metrics6.is_success is False
     
     def test_request_metrics_to_dict(self):
         """Test to_dict method."""
@@ -171,6 +168,7 @@ class TestRequestMetrics:
         metrics.start()
         metrics.end(status=200)
         metrics.increment_redirect()
+        metrics.retry_exhausted_count = 2
         
         d = metrics.to_dict()
         
@@ -180,7 +178,7 @@ class TestRequestMetrics:
         assert d['url'] == 'https://example.com/start'
         assert d['final_url'] == 'https://example.com/end'
         assert d['redirect_count'] == 1
-        assert d['retry_count'] == 0
+        assert d['retry_exhausted_count'] == 2
         assert d['final_status'] == 200
         assert d['is_success'] is True
         assert 'elapsed_seconds' in d
@@ -195,6 +193,7 @@ class TestRequestMetrics:
         
         assert 'RequestMetrics' in repr_str
         assert 'id=' in repr_str
+        assert 'retries_exhausted' in repr_str
 
 
 class TestRequestContext:
@@ -238,7 +237,7 @@ class TestNewHooks:
             'request_start',
             'request_end',
             'redirect',
-            'retry',
+            'retries_exhausted',
             'error',
         ]
         
@@ -247,11 +246,9 @@ class TestNewHooks:
     
     def test_observability_hooks_constant(self):
         """Test that OBSERVABILITY_HOOKS contains only new hooks."""
-        # response should NOT be in observability hooks
         assert 'response' not in OBSERVABILITY_HOOKS
         
-        # New hooks should be in observability hooks
-        for hook_name in ['request_start', 'request_end', 'redirect', 'retry', 'error']:
+        for hook_name in ['request_start', 'request_end', 'redirect', 'retries_exhausted', 'error']:
             assert hook_name in OBSERVABILITY_HOOKS
     
     def test_response_hook_exceptions_propagate(self):
@@ -260,7 +257,6 @@ class TestNewHooks:
         def bad_response_hook(response, **kwargs):
             raise ValueError("Response hook error")
         
-        # Should raise the exception
         with pytest.raises(ValueError, match="Response hook error"):
             dispatch_hook('response', {'response': [bad_response_hook]}, 'data')
     
@@ -270,18 +266,15 @@ class TestNewHooks:
         def bad_observability_hook(data, **kwargs):
             raise ValueError("Observability hook error")
         
-        # Should NOT raise, but should emit warning
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             
             result = dispatch_hook('request_start', {'request_start': [bad_observability_hook]}, 'data')
             
-            # Should return original data
             assert result == 'data'
             
-            # Should have emitted a warning
             assert len(w) >= 1
-            assert issubclass(w[-1].category, RequestWarning)
+            assert issubclass(w[-1].category, ObservabilityHookWarning)
             assert "Observability hook" in str(w[-1].message)
     
     def test_observability_hook_exceptions_logged(self, caplog):
@@ -293,16 +286,18 @@ class TestNewHooks:
         with caplog.at_level(logging.WARNING):
             dispatch_hook('request_end', {'request_end': [bad_observability_hook]}, 'data')
             
-            # Should have logged a warning
             warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
             assert len(warning_records) >= 1
             assert "Observability hook" in warning_records[0].message
     
-    def test_request_warning_class(self):
-        """Test RequestWarning class."""
-        assert issubclass(RequestWarning, Warning)
+    def test_observability_hook_warning_subclass(self):
+        """Test that ObservabilityHookWarning is a subclass of RequestsWarning."""
+        from requests.exceptions import RequestsWarning
         
-        warning = RequestWarning("Test warning")
+        assert issubclass(ObservabilityHookWarning, RequestsWarning)
+        assert issubclass(ObservabilityHookWarning, Warning)
+        
+        warning = ObservabilityHookWarning("Test warning")
         assert str(warning) == "Test warning"
     
     def test_response_hook_can_modify_data(self):
@@ -340,10 +335,9 @@ class TestResponseObservabilityAttributes:
         """Test that Response has all new observability attributes."""
         response = Response()
         
-        # Check new properties
         assert hasattr(response, 'request_id')
         assert hasattr(response, 'redirect_count')
-        assert hasattr(response, 'retry_count')
+        assert hasattr(response, 'retry_exhausted_count')
         assert hasattr(response, 'is_success')
         assert hasattr(response, 'metrics')
         assert hasattr(response, 'get_metrics_dict')
@@ -376,22 +370,21 @@ class TestResponseObservabilityAttributes:
         response._metrics = metrics
         response.history = ['should', 'not', 'be', 'used']
         
-        assert response.redirect_count == 2  # From metrics, not history
+        assert response.redirect_count == 2
     
-    def test_response_retry_count_default(self):
-        """Test retry_count returns 0 when no metrics."""
+    def test_response_retry_exhausted_count_default(self):
+        """Test retry_exhausted_count returns 0 when no metrics."""
         response = Response()
-        assert response.retry_count == 0
+        assert response.retry_exhausted_count == 0
     
-    def test_response_retry_count_with_metrics(self):
-        """Test retry_count uses metrics.retry_count when available."""
+    def test_response_retry_exhausted_count_with_metrics(self):
+        """Test retry_exhausted_count uses metrics.retry_exhausted_count when available."""
         response = Response()
         metrics = RequestMetrics()
-        metrics.increment_retry()
-        metrics.increment_retry()
+        metrics.retry_exhausted_count = 3
         response._metrics = metrics
         
-        assert response.retry_count == 2
+        assert response.retry_exhausted_count == 3
     
     def test_response_is_success_without_metrics(self):
         """Test is_success without metrics uses status_code."""
@@ -414,13 +407,13 @@ class TestResponseObservabilityAttributes:
     def test_response_is_success_with_metrics(self):
         """Test is_success uses metrics.is_success when available."""
         response = Response()
-        response.status_code = 404  # Should be ignored when metrics is available
+        response.status_code = 404
         
         metrics = RequestMetrics()
-        metrics.end(status=200)  # Success
+        metrics.end(status=200)
         response._metrics = metrics
         
-        assert response.is_success is True  # From metrics
+        assert response.is_success is True
     
     def test_response_metrics_property(self):
         """Test metrics property returns _metrics."""
@@ -444,7 +437,7 @@ class TestResponseObservabilityAttributes:
         assert metrics_dict['final_status'] == 200
         assert metrics_dict['final_url'] == "https://example.com/test"
         assert metrics_dict['is_success'] is True
-        assert 'elapsed_seconds' in metrics_dict
+        assert 'retry_exhausted_count' in metrics_dict
     
     def test_response_with_metrics_get_metrics_dict(self):
         """Test get_metrics_dict when metrics is available."""
@@ -457,6 +450,7 @@ class TestResponseObservabilityAttributes:
         metrics.start()
         metrics.end(status=201)
         metrics.increment_redirect()
+        metrics.retry_exhausted_count = 2
         response._metrics = metrics
         
         metrics_dict = response.get_metrics_dict()
@@ -467,6 +461,7 @@ class TestResponseObservabilityAttributes:
         assert metrics_dict['final_url'] == 'https://final.url'
         assert metrics_dict['final_status'] == 201
         assert metrics_dict['redirect_count'] == 1
+        assert metrics_dict['retry_exhausted_count'] == 2
         assert metrics_dict['is_success'] is True
 
 
@@ -620,13 +615,11 @@ class TestSessionObservability:
                 with pytest.raises(ValueError):
                     session.send(prepared)
             
-            # Check that error hook was called
             error_calls = [h for h in hook_data if h[0] == 'error']
             assert len(error_calls) == 1
             assert error_calls[0][1] is test_exception
             assert isinstance(error_calls[0][2], RequestMetrics)
             
-            # Check that request_end was called
             request_end_calls = [h for h in hook_data if h[0] == 'request_end']
             assert len(request_end_calls) == 1
             assert request_end_calls[0][1]['exception'] is test_exception
@@ -680,27 +673,22 @@ class TestSessionObservability:
                 
                 response = session.send(prepared)
                 
-                # Verify events were captured
                 assert len(events) == 2
                 
-                # Start event
                 assert events[0][0] == 'start'
                 assert events[0][1] == 'GET'
                 assert events[0][2] == 'https://example.com/test'
                 assert events[0][3] is not None
                 
-                # End event
                 assert events[1][0] == 'end'
                 assert events[1][1] is response
                 assert events[1][2] is not None
                 
-                # Verify response metrics
                 assert response.request_id is not None
                 assert response.redirect_count == 0
-                assert response.retry_count == 0
+                assert response.retry_exhausted_count == 0
                 assert response.is_success is True
                 
-                # Verify metrics dict
                 metrics_dict = response.get_metrics_dict()
                 assert metrics_dict['request_id'] == response.request_id
                 assert metrics_dict['final_status'] == 200
@@ -746,13 +734,11 @@ class TestHookIsolation:
                 mock_adapter.send.return_value = mock_response
                 mock_get_adapter.return_value = mock_adapter
                 
-                # Should NOT raise - hooks are isolated
                 with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RequestWarning)
+                    warnings.simplefilter("ignore", ObservabilityHookWarning)
                     
                     response = session.send(prepared)
                     
-                    # Request should still succeed
                     assert response.status_code == 200
                     assert response.request_id is not None
     
@@ -775,6 +761,5 @@ class TestHookIsolation:
                 mock_adapter.send.return_value = mock_response
                 mock_get_adapter.return_value = mock_adapter
                 
-                # Should raise - response hook exceptions propagate
                 with pytest.raises(ValueError, match="Response hook error"):
                     session.send(prepared)

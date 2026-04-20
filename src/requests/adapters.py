@@ -214,30 +214,24 @@ class HTTPAdapter(BaseAdapter):
             self._pool_connections, self._pool_maxsize, block=self._pool_block
         )
 
-    def _get_retry_count_from_error(self, error):
-        """Extract retry count from a MaxRetryError.
+    def _get_retry_exhausted_count(self, error):
+        """Extract the actual number of exhausted retries from MaxRetryError.
         
-        This method attempts to extract the number of retries from a
-        MaxRetryError. If the error has a 'history' attribute (list of
-        retry attempts), its length is the retry count. Otherwise, falls
-        back to checking the Retry object or returns 0.
+        This method extracts the actual number of retry attempts from a
+        MaxRetryError's 'history' attribute. The history is a list of
+        the actual error responses that caused each retry.
         
-        Note: Due to urllib3's internal design, this only provides the
-        retry count when retries are exhausted (MaxRetryError is raised).
-        If retries succeed, the retry count is not available.
+        Important: This only provides the count when retries are exhausted
+        (MaxRetryError is raised). If retries succeed within urllib3, the
+        retry count is not exposed and this will not be called.
         
         :param error: A MaxRetryError instance.
-        :return: The number of retries attempted.
+        :return: The actual number of retries from error.history, or 0 if
+                 no history is available.
         :rtype: int
         """
         if hasattr(error, 'history') and error.history is not None:
             return len(error.history)
-        
-        if hasattr(error, 'pool') and hasattr(error.pool, 'connection_pool_kw'):
-            retry = error.pool.connection_pool_kw.get('retries')
-            if retry is not None and hasattr(retry, 'total'):
-                return retry.total if retry.total is not None else 0
-        
         return 0
 
     def init_poolmanager(
@@ -689,19 +683,18 @@ class HTTPAdapter(BaseAdapter):
             raise ConnectionError(err, request=request)
 
         except MaxRetryError as e:
-            retry_count = self._get_retry_count_from_error(e)
+            retry_exhausted_count = self._get_retry_exhausted_count(e)
             
-            if metrics is not None and retry_count > 0:
-                for _ in range(retry_count):
-                    metrics.increment_retry()
+            if metrics is not None and retry_exhausted_count > 0:
+                metrics.retry_exhausted_count = retry_exhausted_count
             
-            if hooks is not None and retry_count > 0:
+            if hooks is not None and retry_exhausted_count > 0:
                 retry_data = {
                     "exception": e,
-                    "retry_count": retry_count,
+                    "retry_exhausted_count": retry_exhausted_count,
                     "metrics": metrics,
                 }
-                dispatch_hook("retry", hooks, retry_data)
+                dispatch_hook("retries_exhausted", hooks, retry_data)
             
             if isinstance(e.reason, ConnectTimeoutError):
                 # TODO: Remove this in 3.0.0: see #2811

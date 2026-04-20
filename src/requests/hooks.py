@@ -22,10 +22,12 @@ Available hooks:
     redirect response), 'next_request' (the PreparedRequest for the next hop),
     and 'metrics' with current statistics.
 
-``retry``:
-    Triggered when retries are exhausted. Receives a dict with 'exception'
-    (the MaxRetryError/RetryError), 'retry_count' (the number of retries),
-    and 'metrics' with current statistics.
+``retries_exhausted``:
+    Triggered when retries are exhausted (MaxRetryError is raised). Receives
+    a dict with 'exception' (the MaxRetryError), 'retry_exhausted_count'
+    (the actual number of retries from error history), and 'metrics' with
+    current statistics. Note: This is only triggered when retries fail;
+    successful retries are not tracked due to urllib3's internal design.
 
 ``error``:
     Triggered when a request fails with an exception. Receives the exception
@@ -35,15 +37,17 @@ Note:
     - The ``response`` hook maintains backward compatibility: exceptions will
       propagate and may affect the request flow.
     - New observability hooks (``request_start``, ``request_end``, ``redirect``,
-      ``retry``, ``error``) are isolated: exceptions are caught and logged
-      as warnings to prevent breaking the request flow.
+      ``retries_exhausted``, ``error``) are isolated: exceptions are caught
+      and logged as warnings to prevent breaking the request flow.
 """
 import logging
 import warnings
 
-HOOKS = ["response", "request_start", "request_end", "redirect", "retry", "error"]
+from .exceptions import RequestsWarning
 
-OBSERVABILITY_HOOKS = {"request_start", "request_end", "redirect", "retry", "error"}
+HOOKS = ["response", "request_start", "request_end", "redirect", "retries_exhausted", "error"]
+
+OBSERVABILITY_HOOKS = {"request_start", "request_end", "redirect", "retries_exhausted", "error"}
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +63,8 @@ def dispatch_hook(key, hooks, hook_data, **kwargs):
     - For ``response`` hook: Maintains backward compatibility. Exceptions from
       hooks will propagate (same as original behavior).
     - For observability hooks (``request_start``, ``request_end``, ``redirect``,
-      ``retry``, ``error``): Isolated execution. Exceptions are caught and
-      logged as warnings to prevent breaking the request flow.
+      ``retries_exhausted``, ``error``): Isolated execution. Exceptions are
+      caught and logged as warnings to prevent breaking the request flow.
     
     :param key: The hook name (e.g., 'response', 'request_start').
     :param hooks: Dictionary of hooks.
@@ -84,7 +88,7 @@ def dispatch_hook(key, hooks, hook_data, **kwargs):
                         hook_data = _hook_data
                 except Exception as e:
                     msg = f"Observability hook '{key}' raised an exception: {e}"
-                    warnings.warn(msg, category=RequestWarning, stacklevel=3)
+                    warnings.warn(msg, category=ObservabilityHookWarning, stacklevel=3)
                     logger.warning(msg, exc_info=True)
             else:
                 _hook_data = hook(hook_data, **kwargs)
@@ -93,9 +97,15 @@ def dispatch_hook(key, hooks, hook_data, **kwargs):
     return hook_data
 
 
-class RequestWarning(Warning):
-    """Warning category for request-related issues.
+class ObservabilityHookWarning(RequestsWarning):
+    """Warning category for observability hook exceptions.
     
-    Used when observability hooks raise exceptions.
+    This warning is emitted when an observability hook raises an exception.
+    It is a subclass of RequestsWarning to maintain consistency with other
+    Requests warnings.
+    
+    Unlike the ``response`` hook (where exceptions propagate to maintain
+    backward compatibility), observability hooks are isolated to prevent
+    monitoring/telemetry code from breaking the actual request flow.
     """
     pass

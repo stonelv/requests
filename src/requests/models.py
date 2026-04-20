@@ -738,18 +738,22 @@ class Response:
         return len(self.history) if self.history else 0
 
     @property
-    def retry_count(self) -> int:
-        """Number of retries attempted during this request.
+    def retry_exhausted_count(self) -> int:
+        """Number of exhausted retries during this request.
         
-        Note: This count is only populated when the request is made through
-        a Session with observability tracking enabled. Directly created
-        Response objects will always return 0.
+        Important: This count is only populated when retries are exhausted
+        (i.e., when the request fails with RetryError/ConnectionError).
+        Due to urllib3's internal design, successful retries are not tracked.
+        If retries succeed, this will be 0.
         
-        :return: Number of retries.
+        The count comes directly from MaxRetryError.history, which contains
+        the actual retry attempts.
+        
+        :return: Number of exhausted retries, or 0 if not applicable.
         :rtype: int
         """
         if self._metrics is not None:
-            return self._metrics.retry_count
+            return self._metrics.retry_exhausted_count
         return 0
 
     @property
@@ -773,7 +777,7 @@ class Response:
         
         Returns the RequestMetrics object containing detailed metrics
         about this request lifecycle, including timing information,
-        redirect counts, retry counts, and exception details.
+        redirect counts, retry exhausted counts, and exception details.
         
         Can be None if metrics are not available (e.g., in older code
         paths, or when the Response object was created directly rather
@@ -788,7 +792,7 @@ class Response:
         """Get metrics as a dictionary for logging/serialization.
         
         Returns a dictionary with request_id, method, url, final_url,
-        elapsed_seconds, redirect_count, retry_count, final_status,
+        elapsed_seconds, redirect_count, retry_exhausted_count, final_status,
         and is_success.
         
         :rtype: dict
@@ -804,7 +808,7 @@ class Response:
             "end_time": None,
             "elapsed_seconds": self.elapsed.total_seconds(),
             "redirect_count": len(self.history) if self.history else 0,
-            "retry_count": 0,
+            "retry_exhausted_count": 0,
             "final_status": self.status_code,
             "is_success": self.is_success,
             "exception_type": None,

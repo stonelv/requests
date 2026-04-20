@@ -4,7 +4,7 @@ requests.observability
 
 This module provides observability features for Requests, including:
 - Request ID generation and tracking
-- Metrics collection (redirect count, retry count, elapsed time, etc.)
+- Metrics collection (redirect count, retry exhausted count, elapsed time, etc.)
 - Event hooks for monitoring integration
 """
 
@@ -28,8 +28,8 @@ class RequestMetrics:
     """Metrics collected for a single request lifecycle.
     
     This class tracks various metrics throughout the request lifecycle,
-    including timing information, redirect counts, retry counts, and
-    the final status of the request.
+    including timing information, redirect counts, retry exhausted counts,
+    and the final status of the request.
     
     Attributes:
         request_id: Unique identifier for the request.
@@ -39,11 +39,13 @@ class RequestMetrics:
         start_time: Timestamp when the request started (seconds since epoch).
         end_time: Timestamp when the request completed (seconds since epoch).
         redirect_count: Number of redirects followed.
-        retry_count: Number of retries attempted.
-            Note: Due to urllib3's internal design, this is only populated
-            when retries are exhausted (i.e., when the request fails with
-            RetryError/ConnectionError). If retries succeed, the retry count
-            is not available and will be 0.
+        retry_exhausted_count: Number of exhausted retries.
+            Important: This is only populated when retries are exhausted
+            (i.e., when the request fails with RetryError/ConnectionError).
+            Due to urllib3's internal design, successful retries are not tracked.
+            If retries succeed, this will be 0.
+            The count comes directly from MaxRetryError.history,
+            which contains the actual retry attempts.
         final_status: Final HTTP status code (or None if request failed).
         exception: Exception if the request failed, None otherwise.
         extra: Additional user-defined metrics.
@@ -56,7 +58,7 @@ class RequestMetrics:
     start_time: Optional[float] = None
     end_time: Optional[float] = None
     redirect_count: int = 0
-    retry_count: int = 0
+    retry_exhausted_count: int = 0
     final_status: Optional[int] = None
     exception: Optional[Exception] = None
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -109,10 +111,6 @@ class RequestMetrics:
         """Increment the redirect count by 1."""
         self.redirect_count += 1
     
-    def increment_retry(self) -> None:
-        """Increment the retry count by 1."""
-        self.retry_count += 1
-    
     def to_dict(self) -> Dict[str, Any]:
         """Convert metrics to a dictionary for logging/serialization.
         
@@ -127,7 +125,7 @@ class RequestMetrics:
             "end_time": self.end_time,
             "elapsed_seconds": self.elapsed.total_seconds(),
             "redirect_count": self.redirect_count,
-            "retry_count": self.retry_count,
+            "retry_exhausted_count": self.retry_exhausted_count,
             "final_status": self.final_status,
             "is_success": self.is_success,
             "exception_type": type(self.exception).__name__ if self.exception else None,
@@ -141,7 +139,8 @@ class RequestMetrics:
         return (
             f"<RequestMetrics id={self.request_id[:8]}... "
             f"status={status} elapsed={elapsed} "
-            f"redirects={self.redirect_count} retries={self.retry_count}>"
+            f"redirects={self.redirect_count} "
+            f"retries_exhausted={self.retry_exhausted_count}>"
         )
 
 
