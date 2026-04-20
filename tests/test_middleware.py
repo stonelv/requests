@@ -4,13 +4,25 @@ import pytest
 from unittest import mock
 
 import requests
-from requests import BaseMiddleware, MiddlewareException
+from requests import (
+    BaseMiddleware,
+    MiddlewareException,
+    MiddlewareStage,
+    RequestMiddleware,
+    ResponseMiddleware,
+    request_middleware,
+    response_middleware,
+)
 from requests.middleware import (
+    _FunctionMiddleware,
+    _should_call_in_stage,
     default_middleware,
     dispatch_request_middleware,
     dispatch_response_middleware,
-    merge_middleware,
     is_middleware,
+    merge_middleware,
+    normalize_middleware,
+    validate_middleware,
 )
 
 
@@ -98,50 +110,384 @@ class TestMiddlewareBase:
     def test_default_middleware(self):
         assert default_middleware() == []
 
+    def test_middleware_stage_enum(self):
+        assert MiddlewareStage.REQUEST.value == "request"
+        assert MiddlewareStage.RESPONSE.value == "response"
+
     def test_is_middleware_base_class(self):
         class MyMiddleware(BaseMiddleware):
             pass
 
         assert is_middleware(MyMiddleware())
 
-    def test_is_middleware_function(self):
+    def test_is_middleware_decorated_function(self):
+        @request_middleware
         def my_middleware(request, **kwargs):
             return request
 
         assert is_middleware(my_middleware)
 
-    def test_is_middleware_invalid(self):
+    def test_is_middleware_wrapped_function(self):
+        def my_func(request, **kwargs):
+            return request
+
+        wrapped = RequestMiddleware(my_func)
+        assert is_middleware(wrapped)
+
+    def test_is_middleware_bare_callable_invalid(self):
+        def my_func(request, **kwargs):
+            return request
+
+        assert not is_middleware(my_func)
+
+    def test_is_middleware_invalid_types(self):
         assert not is_middleware("not a middleware")
         assert not is_middleware(123)
         assert not is_middleware({})
+        assert not is_middleware([])
+
+    def test_validate_middleware_valid(self):
+        @request_middleware
+        def my_middleware(request, **kwargs):
+            return request
+
+        validate_middleware(my_middleware)
+
+    def test_validate_middleware_bare_callable_raises(self):
+        def my_func(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError) as exc_info:
+            validate_middleware(my_func)
+
+        assert "Bare callable" in str(exc_info.value)
+        assert "@request_middleware" in str(exc_info.value)
+
+    def test_validate_middleware_invalid_type_raises(self):
+        with pytest.raises(TypeError) as exc_info:
+            validate_middleware("invalid")
+
+        assert "Invalid middleware" in str(exc_info.value)
+
+
+class TestMiddlewareNormalization:
+    """Tests for middleware normalization."""
+
+    def test_normalize_middleware_none_returns_empty_list(self):
+        assert normalize_middleware(None) == []
+
+    def test_normalize_middleware_single_middleware(self):
+        @request_middleware
+        def my_middleware(request, **kwargs):
+            return request
+
+        result = normalize_middleware(my_middleware)
+        assert result == [my_middleware]
+
+    def test_normalize_middleware_list_of_middleware(self):
+        @request_middleware
+        def m1(request, **kwargs):
+            return request
+
+        @response_middleware
+        def m2(response, **kwargs):
+            return response
+
+        result = normalize_middleware([m1, m2])
+        assert result == [m1, m2]
+
+    def test_normalize_middleware_list_with_bare_callable_raises(self):
+        @request_middleware
+        def valid(request, **kwargs):
+            return request
+
+        def invalid(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError) as exc_info:
+            normalize_middleware([valid, invalid])
+
+        assert "index 1" in str(exc_info.value)
+        assert "Bare callable" in str(exc_info.value)
+
+    def test_normalize_middleware_list_with_invalid_type_raises(self):
+        @request_middleware
+        def valid(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError) as exc_info:
+            normalize_middleware([valid, "invalid"])
+
+        assert "index 1" in str(exc_info.value)
+
+    def test_normalize_middleware_bare_callable_raises(self):
+        def my_func(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError) as exc_info:
+            normalize_middleware(my_func)
+
+        assert "Bare callable" in str(exc_info.value)
+
+    def test_normalize_middleware_invalid_type_raises(self):
+        with pytest.raises(TypeError) as exc_info:
+            normalize_middleware(123)
+
+        assert "Invalid middleware" in str(exc_info.value)
+
+
+class TestFunctionMiddleware:
+    """Tests for function-based middleware."""
+
+    def test_request_middleware_decorator(self):
+        @request_middleware
+        def my_middleware(request, **kwargs):
+            return request
+
+        assert isinstance(my_middleware, _FunctionMiddleware)
+        assert my_middleware._stage == MiddlewareStage.REQUEST
+
+    def test_response_middleware_decorator(self):
+        @response_middleware
+        def my_middleware(response, **kwargs):
+            return response
+
+        assert isinstance(my_middleware, _FunctionMiddleware)
+        assert my_middleware._stage == MiddlewareStage.RESPONSE
+
+    def test_request_middleware_wrapper_class(self):
+        def my_func(request, **kwargs):
+            return request
+
+        wrapped = RequestMiddleware(my_func)
+        assert isinstance(wrapped, _FunctionMiddleware)
+        assert wrapped._stage == MiddlewareStage.REQUEST
+
+    def test_response_middleware_wrapper_class(self):
+        def my_func(response, **kwargs):
+            return response
+
+        wrapped = ResponseMiddleware(my_func)
+        assert isinstance(wrapped, _FunctionMiddleware)
+        assert wrapped._stage == MiddlewareStage.RESPONSE
+
+    def test_function_middleware_callable(self):
+        called = False
+
+        @request_middleware
+        def my_middleware(request, **kwargs):
+            nonlocal called
+            called = True
+            return request
+
+        my_middleware(mock.MagicMock())
+        assert called
+
+    def test_function_middleware_repr(self):
+        @request_middleware
+        def add_header(request, **kwargs):
+            return request
+
+        assert "request" in repr(add_header)
+        assert "add_header" in repr(add_header)
+
+    def test_function_middleware_non_callable_raises(self):
+        with pytest.raises(TypeError):
+            _FunctionMiddleware("not callable", MiddlewareStage.REQUEST)
+
+    def test_function_middleware_invalid_stage_raises(self):
+        def my_func(request, **kwargs):
+            return request
+
+        with pytest.raises(ValueError):
+            _FunctionMiddleware(my_func, "invalid_stage")
+
+
+class TestStageDispatch:
+    """Tests for middleware stage dispatching."""
+
+    def test_should_call_in_stage_base_middleware(self):
+        m = BaseMiddleware()
+        assert _should_call_in_stage(m, MiddlewareStage.REQUEST)
+        assert _should_call_in_stage(m, MiddlewareStage.RESPONSE)
+
+    def test_should_call_in_stage_request_middleware(self):
+        @request_middleware
+        def m(request, **kwargs):
+            return request
+
+        assert _should_call_in_stage(m, MiddlewareStage.REQUEST)
+        assert not _should_call_in_stage(m, MiddlewareStage.RESPONSE)
+
+    def test_should_call_in_stage_response_middleware(self):
+        @response_middleware
+        def m(response, **kwargs):
+            return response
+
+        assert _should_call_in_stage(m, MiddlewareStage.RESPONSE)
+        assert not _should_call_in_stage(m, MiddlewareStage.REQUEST)
+
+    def test_dispatch_request_middleware_only_calls_request_stage(self):
+        request_calls = []
+        response_calls = []
+
+        @request_middleware
+        def request_mw(request, **kwargs):
+            request_calls.append("request")
+            return request
+
+        @response_middleware
+        def response_mw(response, **kwargs):
+            response_calls.append("response")
+            return response
+
+        middleware_list = [request_mw, response_mw]
+        request = mock.MagicMock()
+
+        dispatch_request_middleware(middleware_list, request)
+
+        assert request_calls == ["request"]
+        assert response_calls == []
+
+    def test_dispatch_response_middleware_only_calls_response_stage(self):
+        request_calls = []
+        response_calls = []
+
+        @request_middleware
+        def request_mw(request, **kwargs):
+            request_calls.append("request")
+            return request
+
+        @response_middleware
+        def response_mw(response, **kwargs):
+            response_calls.append("response")
+            return response
+
+        middleware_list = [request_mw, response_mw]
+        response = mock.MagicMock()
+
+        dispatch_response_middleware(middleware_list, response)
+
+        assert request_calls == []
+        assert response_calls == ["response"]
+
+    def test_base_middleware_called_in_both_stages(self):
+        m = CallOrderMiddleware("test")
+        middleware_list = [m]
+
+        request = mock.MagicMock()
+        dispatch_request_middleware(middleware_list, request)
+
+        response = mock.MagicMock()
+        dispatch_response_middleware(middleware_list, response)
+
+        assert m.request_calls == ["test"]
+        assert m.response_calls == ["test"]
+
+    def test_stage_dispatch_with_mixed_middleware(self):
+        call_order = []
+
+        @request_middleware
+        def req1(request, **kwargs):
+            call_order.append("req1-request")
+            return request
+
+        class BothMiddleware(BaseMiddleware):
+            def process_request(self, request, **kwargs):
+                call_order.append("both-request")
+                return request
+
+            def process_response(self, response, **kwargs):
+                call_order.append("both-response")
+                return response
+
+        @response_middleware
+        def resp1(response, **kwargs):
+            call_order.append("resp1-response")
+            return response
+
+        middleware_list = [req1, BothMiddleware(), resp1]
+
+        request = mock.MagicMock()
+        dispatch_request_middleware(middleware_list, request)
+
+        assert call_order == ["req1-request", "both-request"]
+
+        call_order.clear()
+        response = mock.MagicMock()
+        dispatch_response_middleware(middleware_list, response)
+
+        assert call_order == ["resp1-response", "both-response"]
+
+
+class TestMergeMiddleware:
+    """Tests for middleware merging."""
 
     def test_merge_middleware_session_only(self):
-        session_middleware = [CallOrderMiddleware("s1"), CallOrderMiddleware("s2")]
-        merged = merge_middleware(None, session_middleware)
-        assert merged == session_middleware
+        @request_middleware
+        def s1(request, **kwargs):
+            return request
+
+        @response_middleware
+        def s2(response, **kwargs):
+            return response
+
+        merged = merge_middleware(None, [s1, s2])
+        assert merged == [s1, s2]
 
     def test_merge_middleware_request_only(self):
-        request_middleware = [CallOrderMiddleware("r1"), CallOrderMiddleware("r2")]
-        merged = merge_middleware(request_middleware, None)
-        assert merged == request_middleware
+        @request_middleware
+        def r1(request, **kwargs):
+            return request
+
+        @response_middleware
+        def r2(response, **kwargs):
+            return response
+
+        merged = merge_middleware([r1, r2], None)
+        assert merged == [r1, r2]
 
     def test_merge_middleware_both(self):
-        session_middleware = [CallOrderMiddleware("s1"), CallOrderMiddleware("s2")]
-        request_middleware = [CallOrderMiddleware("r1"), CallOrderMiddleware("r2")]
-        merged = merge_middleware(request_middleware, session_middleware)
-        assert merged == [session_middleware[0], session_middleware[1], request_middleware[0], request_middleware[1]]
+        @request_middleware
+        def s1(request, **kwargs):
+            return request
 
-    def test_base_middleware_process_request_returns_request(self):
-        middleware = BaseMiddleware()
-        request = mock.MagicMock()
-        result = middleware.process_request(request)
-        assert result is request
+        @response_middleware
+        def s2(response, **kwargs):
+            return response
 
-    def test_base_middleware_process_response_returns_response(self):
-        middleware = BaseMiddleware()
-        response = mock.MagicMock()
-        result = middleware.process_response(response)
-        assert result is response
+        @request_middleware
+        def r1(request, **kwargs):
+            return request
+
+        @response_middleware
+        def r2(response, **kwargs):
+            return response
+
+        merged = merge_middleware([r1, r2], [s1, s2])
+        assert merged == [s1, s2, r1, r2]
+
+    def test_merge_middleware_validates_session_middleware(self):
+        @request_middleware
+        def valid(request, **kwargs):
+            return request
+
+        def invalid(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError):
+            merge_middleware(None, [valid, invalid])
+
+    def test_merge_middleware_validates_request_middleware(self):
+        @request_middleware
+        def valid(request, **kwargs):
+            return request
+
+        def invalid(request, **kwargs):
+            return request
+
+        with pytest.raises(TypeError):
+            merge_middleware([valid, invalid], None)
 
 
 class TestMiddlewareDispatch:
@@ -229,34 +575,6 @@ class TestMiddlewareDispatch:
         assert result is response
         assert result.original is True
 
-    def test_dispatch_request_middleware_function_based(self):
-        calls = []
-
-        def func_middleware(request, **kwargs):
-            calls.append("called")
-            return request
-
-        middleware_list = [func_middleware]
-        request = mock.MagicMock()
-
-        dispatch_request_middleware(middleware_list, request)
-
-        assert calls == ["called"]
-
-    def test_dispatch_response_middleware_function_based(self):
-        calls = []
-
-        def func_middleware(response, **kwargs):
-            calls.append("called")
-            return response
-
-        middleware_list = [func_middleware]
-        response = mock.MagicMock()
-
-        dispatch_response_middleware(middleware_list, response)
-
-        assert calls == ["called"]
-
 
 class TestMiddlewareException:
     """Tests for middleware exception handling."""
@@ -273,6 +591,7 @@ class TestMiddlewareException:
             dispatch_request_middleware(middleware_list, request)
 
         assert isinstance(exc_info.value.original_exception, ValueError)
+        assert exc_info.value.stage == MiddlewareStage.REQUEST
 
     def test_dispatch_response_middleware_wraps_exception(self):
         class ErrorMiddlewareClass(BaseMiddleware):
@@ -286,6 +605,7 @@ class TestMiddlewareException:
             dispatch_response_middleware(middleware_list, response)
 
         assert isinstance(exc_info.value.original_exception, ValueError)
+        assert exc_info.value.stage == MiddlewareStage.RESPONSE
 
     def test_middleware_exception_contains_middleware_ref(self):
         error_middleware = ErrorMiddleware(ValueError, "request")
@@ -296,6 +616,21 @@ class TestMiddlewareException:
             dispatch_request_middleware(middleware_list, request)
 
         assert exc_info.value.middleware is error_middleware
+
+    def test_middleware_exception_rethrows_if_already_middleware_exception(self):
+        original_exception = MiddlewareException("Original error")
+
+        class RethrowMiddleware(BaseMiddleware):
+            def process_request(self, request, **kwargs):
+                raise original_exception
+
+        middleware_list = [RethrowMiddleware()]
+        request = mock.MagicMock()
+
+        with pytest.raises(MiddlewareException) as exc_info:
+            dispatch_request_middleware(middleware_list, request)
+
+        assert exc_info.value is original_exception
 
 
 class TestSessionMiddleware:
@@ -332,6 +667,23 @@ class TestSessionMiddleware:
         response = session.get("http://test.example.com/")
 
         assert response.status_code == 418
+
+    def test_session_with_invalid_middleware_raises_on_request(self):
+        session = requests.Session()
+
+        def invalid_middleware(request, **kwargs):
+            return request
+
+        session.middleware.append(invalid_middleware)
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        with pytest.raises(TypeError) as exc_info:
+            session.get("http://test.example.com/")
+
+        assert "Bare callable" in str(exc_info.value)
 
     def test_multiple_session_middleware_order(self):
         m1 = SetHeaderMiddleware("X-M1", "v1")
@@ -377,6 +729,34 @@ class TestRequestLevelMiddleware:
         response = session.get("http://test.example.com/", middleware=[middleware])
 
         assert response.status_code == 500
+
+    def test_request_level_with_invalid_middleware_raises(self):
+        session = requests.Session()
+
+        def invalid_middleware(request, **kwargs):
+            return request
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        with pytest.raises(TypeError) as exc_info:
+            session.get("http://test.example.com/", middleware=[invalid_middleware])
+
+        assert "Bare callable" in str(exc_info.value)
+
+    def test_single_request_middleware_not_list(self):
+        session = requests.Session()
+        middleware = SetHeaderMiddleware("X-Single", "single-value")
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        session.get("http://test.example.com/", middleware=middleware)
+
+        captured_request = mock_adapter.send.call_args[0][0]
+        assert captured_request.headers.get("X-Single") == "single-value"
 
 
 class TestMiddlewarePriority:
@@ -519,6 +899,23 @@ class TestMiddlewareExceptionPropagation:
 
         assert mock_adapter.send.called
 
+    def test_middleware_exception_has_stage_info(self):
+        class RequestErrorMiddleware(BaseMiddleware):
+            def process_request(self, request, **kwargs):
+                raise ValueError("Request error")
+
+        session = requests.Session()
+        session.middleware.append(RequestErrorMiddleware())
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        with pytest.raises(MiddlewareException) as exc_info:
+            session.get("http://test.example.com/")
+
+        assert exc_info.value.stage == MiddlewareStage.REQUEST
+
 
 class TestMiddlewareWithPreparedRequest:
     """Tests for middleware with PreparedRequest directly."""
@@ -557,12 +954,13 @@ class TestMiddlewareWithPreparedRequest:
         assert response.status_code == 201
 
 
-class TestFunctionBasedMiddleware:
-    """Tests for function-based middleware."""
+class TestFunctionBasedMiddlewareIntegration:
+    """Tests for function-based middleware integration."""
 
-    def test_function_based_request_middleware(self):
+    def test_decorated_request_middleware(self):
+        @request_middleware
         def add_header(request, **kwargs):
-            request.headers["X-Func-Request"] = "func-value"
+            request.headers["X-Decorated"] = "decorated-value"
             return request
 
         session = requests.Session()
@@ -575,15 +973,16 @@ class TestFunctionBasedMiddleware:
         session.get("http://test.example.com/")
 
         captured_request = mock_adapter.send.call_args[0][0]
-        assert captured_request.headers.get("X-Func-Request") == "func-value"
+        assert captured_request.headers.get("X-Decorated") == "decorated-value"
 
-    def test_function_based_response_middleware(self):
-        def modify_status(response, **kwargs):
+    def test_decorated_response_middleware(self):
+        @response_middleware
+        def set_status(response, **kwargs):
             response.status_code = 404
             return response
 
         session = requests.Session()
-        session.middleware.append(modify_status)
+        session.middleware.append(set_status)
 
         mock_response = create_mock_response(status_code=200)
         mock_adapter = create_mock_adapter(mock_response)
@@ -593,12 +992,13 @@ class TestFunctionBasedMiddleware:
 
         assert response.status_code == 404
 
-    def test_function_based_middleware_none_return(self):
-        def no_op(request, **kwargs):
-            return None
+    def test_wrapped_request_middleware(self):
+        def add_header(request, **kwargs):
+            request.headers["X-Wrapped"] = "wrapped-value"
+            return request
 
         session = requests.Session()
-        session.middleware.append(no_op)
+        session.middleware.append(RequestMiddleware(add_header))
 
         mock_response = create_mock_response()
         mock_adapter = create_mock_adapter(mock_response)
@@ -606,7 +1006,77 @@ class TestFunctionBasedMiddleware:
 
         session.get("http://test.example.com/")
 
-        assert mock_adapter.send.called
+        captured_request = mock_adapter.send.call_args[0][0]
+        assert captured_request.headers.get("X-Wrapped") == "wrapped-value"
+
+    def test_wrapped_response_middleware(self):
+        def set_status(response, **kwargs):
+            response.status_code = 503
+            return response
+
+        session = requests.Session()
+        session.middleware.append(ResponseMiddleware(set_status))
+
+        mock_response = create_mock_response(status_code=200)
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        response = session.get("http://test.example.com/")
+
+        assert response.status_code == 503
+
+    def test_function_middleware_only_calls_in_correct_stage(self):
+        request_calls = []
+        response_calls = []
+
+        @request_middleware
+        def request_only(request, **kwargs):
+            request_calls.append("called")
+            return request
+
+        @response_middleware
+        def response_only(response, **kwargs):
+            response_calls.append("called")
+            return response
+
+        session = requests.Session()
+        session.middleware.extend([request_only, response_only])
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        session.get("http://test.example.com/")
+
+        assert request_calls == ["called"]
+        assert response_calls == ["called"]
+
+    def test_bare_function_not_allowed_in_session(self):
+        def bare_func(request, **kwargs):
+            return request
+
+        session = requests.Session()
+        session.middleware.append(bare_func)
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        with pytest.raises(TypeError):
+            session.get("http://test.example.com/")
+
+    def test_bare_function_not_allowed_in_request_parameter(self):
+        def bare_func(request, **kwargs):
+            return request
+
+        session = requests.Session()
+
+        mock_response = create_mock_response()
+        mock_adapter = create_mock_adapter(mock_response)
+        session.mount("http://", mock_adapter)
+
+        with pytest.raises(TypeError):
+            session.get("http://test.example.com/", middleware=[bare_func])
 
 
 class TestMiddlewareSerialization:
