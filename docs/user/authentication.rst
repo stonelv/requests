@@ -67,6 +67,156 @@ and Requests supports this out of the box as well::
     <Response [200]>
 
 
+AWS Signature Version 4 Authentication
+---------------------------------------
+
+Requests provides built-in support for AWS Signature Version 4 (SigV4)
+authentication, which is used by Amazon Web Services (AWS) APIs including
+Amazon S3, EC2, DynamoDB, and many others.
+
+
+Basic Usage
+~~~~~~~~~~~
+
+To use AWS SigV4 authentication, create an :class:`AWS4Auth <requests.auth.AWS4Auth>`
+instance with your AWS credentials, region, and service name::
+
+    >>> import requests
+    >>> from requests.auth import AWS4Auth
+    >>> auth = AWS4Auth(
+    ...     access_key='AKIAIOSFODNN7EXAMPLE',
+    ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ...     region='us-east-1',
+    ...     service='s3'
+    ... )
+    >>> response = requests.get(
+    ...     'https://examplebucket.s3.amazonaws.com/test.txt',
+    ...     auth=auth
+    ... )
+
+The :class:`AWS4Auth <requests.auth.AWS4Auth>` class supports both header-based
+authentication (default) and query string authentication for presigned URLs.
+
+
+Parameters
+~~~~~~~~~~
+
+:class:`AWS4Auth <requests.auth.AWS4Auth>` accepts the following parameters:
+
+- ``access_key``: Your AWS access key ID
+- ``secret_key``: Your AWS secret access key
+- ``region``: AWS region (e.g., 'us-east-1', 'eu-west-1', 'ap-northeast-1')
+- ``service``: AWS service name (e.g., 's3', 'ec2', 'dynamodb', 'lambda')
+- ``session_token``: Optional session token for temporary credentials (from STS)
+- ``include_in_query``: If ``True``, include signature in query string for
+  presigned URLs. Default is ``False`` (use headers).
+- ``expires``: Expiration time in seconds for presigned URLs. Default is 3600
+  (1 hour). Maximum is 604800 (7 days).
+
+
+Temporary Credentials (Session Token)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When using temporary credentials from AWS Security Token Service (STS), you
+must include the session token::
+
+    >>> auth = AWS4Auth(
+    ...     access_key='ASIAXXXXXXXXXXXXXXXX',
+    ...     secret_key='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    ...     region='us-east-1',
+    ...     service='s3',
+    ...     session_token='FwoGZXIvYXdzEIL//////////wEaDMyExampleSessionToken'
+    ... )
+
+The session token will be included in the ``X-Amz-Security-Token`` header
+for header-based auth, or as a query parameter for query string auth.
+
+
+Presigned URLs (Query String Authentication)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To generate presigned URLs with the signature in the query string, set
+``include_in_query=True``::
+
+    >>> auth = AWS4Auth(
+    ...     access_key='AKIAIOSFODNN7EXAMPLE',
+    ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ...     region='us-east-1',
+    ...     service='s3',
+    ...     include_in_query=True,
+    ...     expires=86400  # 24 hours
+    ... )
+    >>> req = requests.Request(
+    ...     'GET',
+    ...     'https://examplebucket.s3.amazonaws.com/test.txt',
+    ...     auth=auth
+    ... )
+    >>> prepared = req.prepare()
+    >>> print(prepared.url)
+    https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&...
+
+The resulting URL contains all authentication information in the query string
+and can be shared with others to grant temporary access to your AWS resources.
+
+
+Service-Specific Behavior
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The :class:`AWS4Auth <requests.auth.AWS4Auth>` class handles some service-specific
+behaviors automatically:
+
+- **Amazon S3**: Paths are not normalized (double slashes are preserved), and
+  forward slashes in object key names are not URI-encoded.
+- **Other services**: Paths are normalized (``.`` and ``..`` are resolved,
+  redundant slashes are removed).
+
+
+Examples
+~~~~~~~~
+
+**Uploading to S3 with header auth**::
+
+    >>> auth = AWS4Auth(
+    ...     access_key='AKIAIOSFODNN7EXAMPLE',
+    ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ...     region='us-east-1',
+    ...     service='s3'
+    ... )
+    >>> response = requests.put(
+    ...     'https://examplebucket.s3.amazonaws.com/newfile.txt',
+    ...     data='Hello, World!',
+    ...     auth=auth
+    ... )
+
+**Listing objects with query parameters**::
+
+    >>> auth = AWS4Auth(
+    ...     access_key='AKIAIOSFODNN7EXAMPLE',
+    ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ...     region='us-east-1',
+    ...     service='s3'
+    ... )
+    >>> response = requests.get(
+    ...     'https://examplebucket.s3.amazonaws.com/',
+    ...     params={'max-keys': 10, 'prefix': 'photos/'},
+    ...     auth=auth
+    ... )
+
+**Using with a Session**::
+
+    >>> session = requests.Session()
+    >>> session.auth = AWS4Auth(
+    ...     access_key='AKIAIOSFODNN7EXAMPLE',
+    ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    ...     region='us-east-1',
+    ...     service='ec2'
+    ... )
+    >>> response = session.get(
+    ...     'https://ec2.us-east-1.amazonaws.com/',
+    ...     params={'Action': 'DescribeInstances', 'Version': '2016-11-15'}
+    ... )
+
+
 OAuth 1 Authentication
 ----------------------
 
