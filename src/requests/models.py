@@ -55,6 +55,7 @@ from .status_codes import codes
 from .structures import CaseInsensitiveDict
 from .utils import (
     check_header_validity,
+    flatten_params,
     get_auth_from_url,
     guess_filename,
     guess_json_utf,
@@ -104,12 +105,40 @@ class RequestEncodingMixin:
         return "".join(url)
 
     @staticmethod
+    def _has_nested_structure(data):
+        """Check if data contains nested dict/list/tuple structures.
+
+        This is used to determine whether to use the new flatten_params
+        function or the traditional encoding method for backwards compatibility.
+        """
+        if isinstance(data, Mapping):
+            for v in data.values():
+                if isinstance(v, (Mapping, list, tuple)) and not isinstance(v, basestring):
+                    if isinstance(v, (list, tuple)):
+                        for item in v:
+                            if isinstance(item, (Mapping, list, tuple)) and not isinstance(item, basestring):
+                                return True
+                    else:
+                        return True
+        elif isinstance(data, (list, tuple)):
+            for item in data:
+                if isinstance(item, (Mapping, list, tuple)) and not isinstance(item, basestring):
+                    if len(item) == 2 and not isinstance(item[0], (Mapping, list, tuple)) and not isinstance(item[1], (Mapping, list, tuple)):
+                        continue
+                    return True
+        return False
+
+    @staticmethod
     def _encode_params(data):
         """Encode parameters in a piece of data.
 
         Will successfully encode parameters when passed as a dict or a list of
         2-tuples. Order is retained if data is a list of 2-tuples but arbitrary
         if parameters are supplied as a dict.
+
+        This method now supports nested dict/list/tuple structures through the
+        flatten_params function, while maintaining backwards compatibility for
+        simple parameter structures.
         """
 
         if isinstance(data, (str, bytes)):
@@ -117,11 +146,10 @@ class RequestEncodingMixin:
         elif hasattr(data, "read"):
             return data
         elif hasattr(data, "__iter__"):
-            result = []
-            for k, vs in to_key_val_list(data):
-                if isinstance(vs, basestring) or not hasattr(vs, "__iter__"):
-                    vs = [vs]
-                for v in vs:
+            if RequestEncodingMixin._has_nested_structure(data):
+                flattened = flatten_params(data, repeat_key=True, empty_value="omit")
+                result = []
+                for k, v in flattened:
                     if v is not None:
                         result.append(
                             (
@@ -129,7 +157,21 @@ class RequestEncodingMixin:
                                 v.encode("utf-8") if isinstance(v, str) else v,
                             )
                         )
-            return urlencode(result, doseq=True)
+                return urlencode(result, doseq=True)
+            else:
+                result = []
+                for k, vs in to_key_val_list(data):
+                    if isinstance(vs, basestring) or not hasattr(vs, "__iter__"):
+                        vs = [vs]
+                    for v in vs:
+                        if v is not None:
+                            result.append(
+                                (
+                                    k.encode("utf-8") if isinstance(k, str) else k,
+                                    v.encode("utf-8") if isinstance(v, str) else v,
+                                )
+                            )
+                return urlencode(result, doseq=True)
         else:
             return data
 

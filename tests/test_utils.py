@@ -19,6 +19,7 @@ from requests.utils import (
     address_in_network,
     dotted_netmask,
     extract_zipped_paths,
+    flatten_params,
     get_auth_from_url,
     get_encoding_from_headers,
     get_encodings_from_content,
@@ -975,3 +976,181 @@ def test_should_bypass_proxies_win_registry_ProxyOverride_value(monkeypatch):
     monkeypatch.setattr(winreg, "OpenKey", OpenKey)
     monkeypatch.setattr(winreg, "QueryValueEx", QueryValueEx)
     assert should_bypass_proxies("http://example.com/", None) is False
+
+
+class TestFlattenParams:
+    """Tests for the flatten_params utility function."""
+
+    def test_simple_dict(self):
+        """Test flattening a simple dictionary."""
+        data = {"key1": "value1", "key2": "value2"}
+        result = flatten_params(data)
+        assert len(result) == 2
+        assert ("key1", "value1") in result
+        assert ("key2", "value2") in result
+
+    def test_nested_dict(self):
+        """Test flattening a nested dictionary."""
+        data = {
+            "user": {
+                "name": "John",
+                "age": 30,
+                "address": {
+                    "city": "New York",
+                    "zip": "10001"
+                }
+            }
+        }
+        result = flatten_params(data)
+        assert ("user[name]", "John") in result
+        assert ("user[age]", 30) in result
+        assert ("user[address][city]", "New York") in result
+        assert ("user[address][zip]", "10001") in result
+
+    def test_list_with_indices(self):
+        """Test flattening a list with indices (default behavior)."""
+        data = {"items": ["apple", "banana", "cherry"]}
+        result = flatten_params(data)
+        assert ("items[0]", "apple") in result
+        assert ("items[1]", "banana") in result
+        assert ("items[2]", "cherry") in result
+
+    def test_list_with_repeat_key(self):
+        """Test flattening a list with repeat_key=True."""
+        data = {"items": ["apple", "banana", "cherry"]}
+        result = flatten_params(data, repeat_key=True)
+        assert result == [("items", "apple"), ("items", "banana"), ("items", "cherry")]
+
+    def test_nested_list(self):
+        """Test flattening a nested list structure."""
+        data = {
+            "users": [
+                {"name": "John", "age": 30},
+                {"name": "Jane", "age": 25}
+            ]
+        }
+        result = flatten_params(data)
+        assert ("users[0][name]", "John") in result
+        assert ("users[0][age]", 30) in result
+        assert ("users[1][name]", "Jane") in result
+        assert ("users[1][age]", 25) in result
+
+    def test_empty_value_omit(self):
+        """Test empty value strategy: 'omit' (default)."""
+        data = {
+            "key1": "value1",
+            "key2": None,
+            "key3": "",
+            "key4": [],
+            "key5": {}
+        }
+        result = flatten_params(data, empty_value="omit")
+        assert result == [("key1", "value1")]
+
+    def test_empty_value_empty(self):
+        """Test empty value strategy: 'empty'."""
+        data = {
+            "key1": "value1",
+            "key2": None,
+            "key3": ""
+        }
+        result = flatten_params(data, empty_value="empty")
+        assert ("key1", "value1") in result
+        assert ("key2", "") in result
+        assert ("key3", "") in result
+
+    def test_empty_value_null(self):
+        """Test empty value strategy: 'null'."""
+        data = {
+            "key1": "value1",
+            "key2": None,
+            "key3": ""
+        }
+        result = flatten_params(data, empty_value="null")
+        assert ("key1", "value1") in result
+        assert ("key2", "null") in result
+        assert ("key3", "null") in result
+
+    def test_sort_keys(self):
+        """Test sort_keys parameter."""
+        data = {"z": "z", "a": "a", "m": "m"}
+        result = flatten_params(data, sort_keys=True)
+        assert result == [("a", "a"), ("m", "m"), ("z", "z")]
+
+    def test_sort_keys_nested(self):
+        """Test sort_keys parameter with nested dictionaries."""
+        data = {
+            "user": {
+                "name": "John",
+                "age": 30,
+                "address": {
+                    "zip": "10001",
+                    "city": "New York"
+                }
+            }
+        }
+        result = flatten_params(data, sort_keys=True)
+        assert result[0] == ("user[address][city]", "New York")
+        assert result[1] == ("user[address][zip]", "10001")
+        assert result[2] == ("user[age]", 30)
+        assert result[3] == ("user[name]", "John")
+
+    def test_none_data(self):
+        """Test passing None as data."""
+        result = flatten_params(None)
+        assert result == []
+
+    def test_empty_dict(self):
+        """Test passing an empty dictionary."""
+        result = flatten_params({})
+        assert result == []
+
+    def test_tuple(self):
+        """Test flattening a tuple."""
+        data = {"items": ("apple", "banana")}
+        result = flatten_params(data)
+        assert ("items[0]", "apple") in result
+        assert ("items[1]", "banana") in result
+
+    def test_complex_nested_structure(self):
+        """Test a complex nested structure with multiple levels."""
+        data = {
+            "request": {
+                "method": "GET",
+                "params": {
+                    "filter": {
+                        "status": ["active", "pending"],
+                        "date": {
+                            "from": "2023-01-01",
+                            "to": "2023-12-31"
+                        }
+                    },
+                    "page": 1,
+                    "limit": 10
+                }
+            }
+        }
+        result = flatten_params(data)
+        
+        assert ("request[method]", "GET") in result
+        assert ("request[params][filter][status][0]", "active") in result
+        assert ("request[params][filter][status][1]", "pending") in result
+        assert ("request[params][filter][date][from]", "2023-01-01") in result
+        assert ("request[params][filter][date][to]", "2023-12-31") in result
+        assert ("request[params][page]", 1) in result
+        assert ("request[params][limit]", 10) in result
+
+    def test_complex_with_repeat_key(self):
+        """Test a complex structure with repeat_key=True."""
+        data = {
+            "filter": {
+                "status": ["active", "pending"],
+                "tags": ["important", "urgent"]
+            }
+        }
+        result = flatten_params(data, repeat_key=True)
+        
+        assert ("filter[status]", "active") in result
+        assert ("filter[status]", "pending") in result
+        assert ("filter[tags]", "important") in result
+        assert ("filter[tags]", "urgent") in result
