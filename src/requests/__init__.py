@@ -161,15 +161,19 @@ from .__version__ import (
     __url__,
     __version__,
 )
-from .api import delete, get, head, options, patch, post, put, request
+from .api import delete, download, get, head, options, patch, post, put, request
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
+    ContentLengthMismatchError,
+    DownloadError,
+    ETagMismatchError,
     FileModeWarning,
     HTTPError,
     JSONDecodeError,
     ReadTimeout,
     RequestException,
+    ResumeNotSupportedError,
     Timeout,
     TooManyRedirects,
     URLRequired,

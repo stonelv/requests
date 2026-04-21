@@ -24,7 +24,10 @@ from .cookies import (
 from .exceptions import (
     ChunkedEncodingError,
     ContentDecodingError,
+    ContentLengthMismatchError,
+    ETagMismatchError,
     InvalidSchema,
+    ResumeNotSupportedError,
     TooManyRedirects,
 )
 from .hooks import default_hooks, dispatch_hook
@@ -790,6 +793,160 @@ class Session(SessionRedirectMixin):
 
         # Nothing matches :-/
         raise InvalidSchema(f"No connection adapters were found for {url!r}")
+
+    def download(
+        self,
+        url,
+        path,
+        resume=False,
+        chunk_size=8192,
+        verify_checks=True,
+        **kwargs,
+    ):
+        """Downloads a file from a URL to a local path with support for
+        resuming interrupted downloads and content verification.
+
+        :param url: URL of the file to download.
+        :param path: Local path where the file will be saved.
+        :param resume: If True, attempt to resume a partial download
+            using Range requests. Defaults to False.
+        :param chunk_size: Size of chunks to use when streaming the
+            response content. Defaults to 8192 bytes.
+        :param verify_checks: If True, verify downloaded content using
+            Content-Length and ETag headers when available. Defaults to True.
+        :param \*\*kwargs: Optional arguments that ``request`` takes.
+        :return: A dictionary with download information:
+            - 'url': The final URL after any redirects
+            - 'path': The local path where the file was saved
+            - 'size': Total size of the downloaded file in bytes
+            - 'resumed': Whether the download was resumed
+            - 'etag': The ETag of the resource (if available)
+            - 'content_length': The expected Content-Length (if available)
+        :rtype: dict
+
+        Usage::
+
+          >>> import requests
+          >>> requests.download('https://example.com/file.zip', 'file.zip')
+          >>> # Resume a partial download
+          >>> requests.download('https://example.com/file.zip', 'file.zip', resume=True)
+        """
+        import hashlib
+        import os
+
+        path = os.path.expanduser(path)
+        file_exists = os.path.exists(path)
+        file_size = os.path.getsize(path) if file_exists else 0
+        resumed = False
+        expected_etag = None
+        expected_content_length = None
+
+        headers = kwargs.pop("headers", {})
+
+        if resume and file_exists and file_size > 0:
+            headers["Range"] = f"bytes={file_size}-"
+
+        kwargs["headers"] = headers
+        kwargs["stream"] = True
+
+        resp = self.get(url, **kwargs)
+        resp.raise_for_status()
+
+        if resume and resp.status_code == 206:
+            content_range = resp.headers.get("Content-Range", "")
+            if content_range.startswith("bytes "):
+                range_info = content_range.split(" ")[1]
+                if "/" in range_info:
+                    start_end, total = range_info.split("/")
+                    if "-" in start_end:
+                        start, _ = start_end.split("-")
+                        if int(start) == file_size:
+                            resumed = True
+                            if total != "*":
+                                expected_content_length = int(total)
+
+        if resume and resp.status_code == 200 and file_size > 0:
+            accept_ranges = resp.headers.get("Accept-Ranges", "")
+            if accept_ranges.lower() == "none":
+                raise ResumeNotSupportedError(
+                    "Server does not support Range requests",
+                    response=resp,
+                )
+
+        if verify_checks:
+            expected_etag = resp.headers.get("ETag")
+            if expected_content_length is None:
+                content_length_header = resp.headers.get("Content-Length")
+                if content_length_header:
+                    try:
+                        expected_content_length = int(content_length_header)
+                    except ValueError:
+                        expected_content_length = None
+
+        mode = "ab" if resumed else "wb"
+        bytes_downloaded = 0
+
+        with open(path, mode) as f:
+            for chunk in resp.iter_content(chunk_size=chunk_size):
+                if chunk:
+                    f.write(chunk)
+                    bytes_downloaded += len(chunk)
+
+        resp.close()
+
+        final_size = os.path.getsize(path)
+
+        if verify_checks:
+            if expected_content_length is not None and final_size != expected_content_length:
+                raise ContentLengthMismatchError(
+                    f"Downloaded file size ({final_size} bytes) does not match "
+                    f"expected Content-Length ({expected_content_length} bytes)",
+                    response=resp,
+                )
+
+            if expected_etag and expected_etag.startswith('"'):
+                if hashlib:
+                    file_hash = self._compute_file_hash(path)
+                    etag_value = expected_etag.strip('"')
+                    if "-" in etag_value:
+                        pass
+                    else:
+                        try:
+                            int(etag_value, 16)
+                            if len(etag_value) in (32, 40, 64):
+                                if etag_value.lower() != file_hash.lower():
+                                    raise ETagMismatchError(
+                                        f"Downloaded file ETag does not match expected value",
+                                        response=resp,
+                                    )
+                        except ValueError:
+                            pass
+
+        return {
+            "url": resp.url,
+            "path": path,
+            "size": final_size,
+            "resumed": resumed,
+            "etag": expected_etag,
+            "content_length": expected_content_length,
+        }
+
+    def _compute_file_hash(self, path, chunk_size=8192):
+        """Compute MD5 hash of a file for ETag verification.
+
+        This is a helper method used internally by download() to verify
+        file integrity when ETag headers are available.
+        """
+        import hashlib
+
+        md5 = hashlib.md5()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                md5.update(chunk)
+        return md5.hexdigest()
 
     def close(self):
         """Closes all adapters and as such the session"""
