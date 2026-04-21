@@ -106,26 +106,56 @@ class RequestEncodingMixin:
 
     @staticmethod
     def _has_nested_structure(data):
-        """Check if data contains nested dict/list/tuple structures.
+        """Check if data contains truly nested dict/list/tuple structures.
 
         This is used to determine whether to use the new flatten_params
-        function or the traditional encoding method for backwards compatibility.
+        function with bracket notation or the traditional encoding method
+        for backwards compatibility.
+
+        Returns True only when:
+        - A value is itself a dict (e.g., {'a': {'b': 1}})
+        - A list/tuple contains nested dict/list/tuple (e.g., {'a': [{'b': 1}]} or {'a': [[1, 2]]})
+
+        Returns False (use traditional encoding) when:
+        - Simple values (e.g., {'a': 1})
+        - Lists of primitive values (e.g., {'a': [1, 2, 3]} → 'a=1&a=2&a=3')
+        - 2-tuple key-value pairs (e.g., [('a', 1), ('a', 2)] → 'a=1&a=2')
         """
+
+        def _contains_nested(value):
+            """Check if a value contains nested structures that require bracket notation.
+
+            Returns True if the value is:
+            - A Mapping (dict)
+            - A list/tuple whose ANY element is a Mapping or another list/tuple
+            """
+            if isinstance(value, Mapping):
+                return True
+            if isinstance(value, (list, tuple)) and not isinstance(value, basestring):
+                for item in value:
+                    if isinstance(item, Mapping):
+                        return True
+                    if isinstance(item, (list, tuple)) and not isinstance(item, basestring):
+                        return True
+            return False
+
         if isinstance(data, Mapping):
             for v in data.values():
-                if isinstance(v, (Mapping, list, tuple)) and not isinstance(v, basestring):
-                    if isinstance(v, (list, tuple)):
-                        for item in v:
-                            if isinstance(item, (Mapping, list, tuple)) and not isinstance(item, basestring):
-                                return True
-                    else:
+                if isinstance(v, Mapping):
+                    return True
+                if isinstance(v, (list, tuple)) and not isinstance(v, basestring):
+                    if _contains_nested(v):
                         return True
         elif isinstance(data, (list, tuple)):
             for item in data:
-                if isinstance(item, (Mapping, list, tuple)) and not isinstance(item, basestring):
-                    if len(item) == 2 and not isinstance(item[0], (Mapping, list, tuple)) and not isinstance(item[1], (Mapping, list, tuple)):
-                        continue
+                if isinstance(item, Mapping):
                     return True
+                if isinstance(item, (list, tuple)) and not isinstance(item, basestring):
+                    if len(item) == 2:
+                        if _contains_nested(item[1]):
+                            return True
+                    else:
+                        return True
         return False
 
     @staticmethod
@@ -147,7 +177,7 @@ class RequestEncodingMixin:
             return data
         elif hasattr(data, "__iter__"):
             if RequestEncodingMixin._has_nested_structure(data):
-                flattened = flatten_params(data, repeat_key=True, empty_value="omit")
+                flattened = flatten_params(data, repeat_key=False, empty_value="omit")
                 result = []
                 for k, v in flattened:
                     if v is not None:
