@@ -136,6 +136,22 @@ class UnrewindableBodyError(RequestException):
     """Requests encountered an error when trying to rewind a body."""
 
 
+class DownloadError(RequestException):
+    """An error occurred during file download."""
+
+
+class ContentLengthMismatchError(DownloadError):
+    """Downloaded content length does not match expected length."""
+
+
+class ETagMismatchError(DownloadError):
+    """Downloaded content ETag does not match expected ETag."""
+
+
+class ResumeNotSupportedError(DownloadError):
+    """Server does not support resume (Range requests)."""
+
+
 # Warnings
 
 

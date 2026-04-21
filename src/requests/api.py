@@ -155,3 +155,40 @@ def delete(url, **kwargs):
     """
 
     return request("delete", url, **kwargs)
+
+
+def download(url, path, resume=False, chunk_size=8192, verify_checks=True, **kwargs):
+    r"""Downloads a file from a URL to a local path with support for
+    resuming interrupted downloads and content verification.
+
+    :param url: URL of the file to download.
+    :param path: Local path where the file will be saved.
+    :param resume: If True, attempt to resume a partial download
+        using Range requests. Defaults to False.
+    :param chunk_size: Size of chunks to use when streaming the
+        response content. Defaults to 8192 bytes.
+    :param verify_checks: If True, verify downloaded content using
+        Content-Length and ETag headers when available. Defaults to True.
+    :param \*\*kwargs: Optional arguments that ``request`` takes.
+    :return: A dictionary with download information.
+    :rtype: dict
+
+    Usage::
+
+      >>> import requests
+      >>> # Basic download
+      >>> result = requests.download('https://example.com/file.zip', 'file.zip')
+      >>> # Resume a partial download
+      >>> result = requests.download('https://example.com/file.zip', 'file.zip', resume=True)
+      >>> # Disable content verification
+      >>> result = requests.download('https://example.com/file.zip', 'file.zip', verify_checks=False)
+    """
+    with sessions.Session() as session:
+        return session.download(
+            url=url,
+            path=path,
+            resume=resume,
+            chunk_size=chunk_size,
+            verify_checks=verify_checks,
+            **kwargs,
+        )
