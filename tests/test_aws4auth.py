@@ -155,11 +155,30 @@ class TestAWS4AuthSignature:
         assert auth._uri_encode('test file.txt') == 'test%20file.txt'
         assert auth._uri_encode('test$file.txt') == 'test%24file.txt'
         
-        assert auth._uri_encode('/path/to/file', encode_slash=True) == '%2Fpath%2Fto%2Ffile'
-        assert auth._uri_encode('/path/to/file', encode_slash=False) == '/path/to/file'
+        assert auth._uri_encode('/') == '%2F'
+        
+        assert auth._uri_encode('a') == 'a'
+        assert auth._uri_encode('-') == '-'
+        assert auth._uri_encode('.') == '.'
+        assert auth._uri_encode('_') == '_'
+        assert auth._uri_encode('~') == '~'
+        
+        assert auth._uri_encode(' ') == '%20'
+        
+        assert auth._uri_encode('$') == '%24'
+        assert auth._uri_encode('&') == '%26'
+        assert auth._uri_encode('=') == '%3D'
+        assert auth._uri_encode(':') == '%3A'
+        assert auth._uri_encode(';') == '%3B'
+        assert auth._uri_encode('+') == '%2B'
+        assert auth._uri_encode(',') == '%2C'
+        assert auth._uri_encode('?') == '%3F'
+        assert auth._uri_encode('@') == '%40'
+        
+        assert auth._uri_encode('中国') == '%E4%B8%AD%E5%9B%BD'
     
-    def test_normalize_path_s3(self):
-        """Test path normalization for S3."""
+    def test_uri_decode(self):
+        """Test URI decoding."""
         auth = AWS4Auth(
             access_key='key',
             secret_key='secret',
@@ -167,12 +186,38 @@ class TestAWS4AuthSignature:
             service='s3'
         )
         
-        assert auth._normalize_path('/test//path/../file') == '/test//path/../file'
-        assert auth._normalize_path('') == '/'
-        assert auth._normalize_path('/photos/Jan/sample.jpg') == '/photos/Jan/sample.jpg'
+        assert auth._uri_decode('test.txt') == 'test.txt'
+        assert auth._uri_decode('test%20file.txt') == 'test file.txt'
+        assert auth._uri_decode('test%24file.txt') == 'test$file.txt'
+        assert auth._uri_decode('%2F') == '/'
+        
+        assert auth._uri_decode('a%2Fb') == 'a/b'
+        assert auth._uri_decode('') == ''
     
-    def test_normalize_path_other(self):
-        """Test path normalization for non-S3 services."""
+    def test_build_canonical_uri_s3(self):
+        """Test canonical URI building for S3."""
+        auth = AWS4Auth(
+            access_key='key',
+            secret_key='secret',
+            region='us-east-1',
+            service='s3'
+        )
+        
+        assert auth._build_canonical_uri('') == '/'
+        assert auth._build_canonical_uri('/') == '/'
+        
+        assert auth._build_canonical_uri('/test.txt') == '/test.txt'
+        
+        assert auth._build_canonical_uri('/photos/Jan/sample.jpg') == '/photos/Jan/sample.jpg'
+        
+        assert auth._build_canonical_uri('/test%24file.txt') == '/test%24file.txt'
+        
+        assert auth._build_canonical_uri('/test file.txt') == '/test%20file.txt'
+        
+        assert auth._build_canonical_uri('/test//path/../file') == '/test//path/../file'
+    
+    def test_build_canonical_uri_other(self):
+        """Test canonical URI building for non-S3 services."""
         auth = AWS4Auth(
             access_key='key',
             secret_key='secret',
@@ -180,9 +225,16 @@ class TestAWS4AuthSignature:
             service='ec2'
         )
         
-        assert auth._normalize_path('/test/./path/../file') == '/test/file'
-        assert auth._normalize_path('/test//path/') == '/test/path/'
-        assert auth._normalize_path('') == '/'
+        assert auth._build_canonical_uri('') == '/'
+        assert auth._build_canonical_uri('/') == '/'
+        
+        assert auth._build_canonical_uri('/test/./path/../file') == '/test/file'
+        
+        assert auth._build_canonical_uri('/test//path/') == '/test/path/'
+        
+        assert auth._build_canonical_uri('/test%24file.txt') == '/test%24file.txt'
+        
+        assert auth._build_canonical_uri('/api/v1/../v2/users') == '/api/v2/users'
 
 
 class TestAWS4AuthIntegration:
@@ -383,26 +435,49 @@ class TestAWS4AuthIntegration:
 
 
 class TestAWS4AuthTestVectors:
-    """Tests using AWS SigV4 test vectors."""
+    """Tests using AWS SigV4 official test vectors from AWS documentation.
+    
+    These tests use exact values from:
+    https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    """
     
     TEST_CREDENTIALS = {
         'access_key': 'AKIAIOSFODNN7EXAMPLE',
         'secret_key': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
     }
     
+    REGION = 'us-east-1'
+    SERVICE = 's3'
+    DATESTAMP = '20130524'
+    AMZDATE = '20130524T000000Z'
+    
+    EMPTY_BODY_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+    
     def _sign(self, key, msg):
         return hmac.new(key, msg.encode('utf-8'), hashlib.sha256).digest()
     
-    def test_canonical_request_get_object(self):
-        """Test canonical request for GET Object example from AWS docs.
+    def test_get_object_exact_canonical_request(self):
+        """Test GET Object example from AWS docs - exact canonical request.
         
-        Example: GET /test.txt with Range header
+        Example: GET /test.txt with Range: bytes=0-9
+        
+        Expected CanonicalRequest:
+        GET
+        /test.txt
+        
+        host:examplebucket.s3.amazonaws.com
+        range:bytes=0-9
+        x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        x-amz-date:20130524T000000Z
+        
+        host;range;x-amz-content-sha256;x-amz-date
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         """
         auth = AWS4Auth(
             access_key=self.TEST_CREDENTIALS['access_key'],
             secret_key=self.TEST_CREDENTIALS['secret_key'],
-            region='us-east-1',
-            service='s3'
+            region=self.REGION,
+            service=self.SERVICE
         )
         
         req = Request(
@@ -411,34 +486,140 @@ class TestAWS4AuthTestVectors:
             headers={
                 'host': 'examplebucket.s3.amazonaws.com',
                 'range': 'bytes=0-9',
-                'x-amz-content-sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-                'x-amz-date': '20130524T000000Z'
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
             }
         )
         
         prepared = req.prepare()
         
         canonical_request, _, _, _ = auth._build_canonical_request(
-            prepared, '20130524T000000Z', '20130524'
+            prepared, self.AMZDATE, self.DATESTAMP
         )
         
         lines = canonical_request.split('\n')
+        assert len(lines) == 10
+        
         assert lines[0] == 'GET'
         assert lines[1] == '/test.txt'
         assert lines[2] == ''
         
-        assert 'host:examplebucket.s3.amazonaws.com' in canonical_request
-        assert 'range:bytes=0-9' in canonical_request
-        assert 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' in canonical_request
-        assert 'x-amz-date:20130524T000000Z' in canonical_request
+        assert lines[3] == 'host:examplebucket.s3.amazonaws.com'
+        assert lines[4] == 'range:bytes=0-9'
+        assert lines[5] == f'x-amz-content-sha256:{self.EMPTY_BODY_HASH}'
+        assert lines[6] == f'x-amz-date:{self.AMZDATE}'
+        
+        assert lines[7] == ''
+        assert lines[8] == 'host;range;x-amz-content-sha256;x-amz-date'
+        assert lines[9] == self.EMPTY_BODY_HASH
     
-    def test_get_bucket_lifecycle(self):
-        """Test GET Bucket Lifecycle example from AWS docs."""
+    def test_get_object_exact_string_to_sign(self):
+        """Test GET Object example - exact string to sign.
+        
+        Expected StringToSign:
+        AWS4-HMAC-SHA256
+        20130524T000000Z
+        20130524/us-east-1/s3/aws4_request
+        7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972
+        """
         auth = AWS4Auth(
             access_key=self.TEST_CREDENTIALS['access_key'],
             secret_key=self.TEST_CREDENTIALS['secret_key'],
-            region='us-east-1',
-            service='s3'
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/test.txt',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'range': 'bytes=0-9',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        string_to_sign, _ = auth._build_string_to_sign(
+            canonical_request, self.AMZDATE, self.DATESTAMP
+        )
+        
+        expected_canonical_hash = '7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972'
+        
+        lines = string_to_sign.split('\n')
+        assert len(lines) == 4
+        
+        assert lines[0] == 'AWS4-HMAC-SHA256'
+        assert lines[1] == self.AMZDATE
+        assert lines[2] == f'{self.DATESTAMP}/{self.REGION}/{self.SERVICE}/aws4_request'
+        assert lines[3] == expected_canonical_hash
+    
+    def test_get_object_exact_signature(self):
+        """Test GET Object example - exact signature.
+        
+        Expected Signature:
+        f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/test.txt',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'range': 'bytes=0-9',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        string_to_sign, _ = auth._build_string_to_sign(
+            canonical_request, self.AMZDATE, self.DATESTAMP
+        )
+        
+        signing_key = auth._get_signature_key(self.DATESTAMP)
+        signature = self._sign(signing_key, string_to_sign).hex().lower()
+        
+        expected_signature = 'f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41'
+        
+        assert signature == expected_signature
+    
+    def test_get_bucket_lifecycle_exact_canonical_request(self):
+        """Test GET Bucket Lifecycle example - exact canonical request.
+        
+        Expected CanonicalRequest:
+        GET
+        /
+        lifecycle=
+        host:examplebucket.s3.amazonaws.com
+        x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        x-amz-date:20130524T000000Z
+        
+        host;x-amz-content-sha256;x-amz-date
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
         )
         
         req = Request(
@@ -446,29 +627,96 @@ class TestAWS4AuthTestVectors:
             'https://examplebucket.s3.amazonaws.com/?lifecycle',
             headers={
                 'host': 'examplebucket.s3.amazonaws.com',
-                'x-amz-content-sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-                'x-amz-date': '20130524T000000Z'
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
             }
         )
         
         prepared = req.prepare()
         
         canonical_request, _, _, _ = auth._build_canonical_request(
-            prepared, '20130524T000000Z', '20130524'
+            prepared, self.AMZDATE, self.DATESTAMP
         )
         
         lines = canonical_request.split('\n')
+        assert len(lines) == 9
+        
         assert lines[0] == 'GET'
         assert lines[1] == '/'
-        assert 'lifecycle=' in lines[2]
+        assert lines[2] == 'lifecycle='
+        assert lines[3] == 'host:examplebucket.s3.amazonaws.com'
+        assert lines[4] == f'x-amz-content-sha256:{self.EMPTY_BODY_HASH}'
+        assert lines[5] == f'x-amz-date:{self.AMZDATE}'
+        assert lines[6] == ''
+        assert lines[7] == 'host;x-amz-content-sha256;x-amz-date'
+        assert lines[8] == self.EMPTY_BODY_HASH
     
-    def test_list_objects(self):
-        """Test List Objects (GET Bucket) example from AWS docs."""
+    def test_get_bucket_lifecycle_exact_signature(self):
+        """Test GET Bucket Lifecycle example - exact signature.
+        
+        Expected StringToSign hash: 9766c798316ff2757b517bc739a67f6213b4ab36dd5da2f94eaebf79c77395ca
+        Expected Signature: fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543
+        """
         auth = AWS4Auth(
             access_key=self.TEST_CREDENTIALS['access_key'],
             secret_key=self.TEST_CREDENTIALS['secret_key'],
-            region='us-east-1',
-            service='s3'
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/?lifecycle',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        string_to_sign, _ = auth._build_string_to_sign(
+            canonical_request, self.AMZDATE, self.DATESTAMP
+        )
+        
+        expected_canonical_hash = '9766c798316ff2757b517bc739a67f6213b4ab36dd5da2f94eaebf79c77395ca'
+        
+        lines = string_to_sign.split('\n')
+        assert lines[3] == expected_canonical_hash
+        
+        signing_key = auth._get_signature_key(self.DATESTAMP)
+        signature = self._sign(signing_key, string_to_sign).hex().lower()
+        
+        expected_signature = 'fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543'
+        
+        assert signature == expected_signature
+    
+    def test_list_objects_exact_canonical_request(self):
+        """Test List Objects (GET Bucket) example - exact canonical request.
+        
+        Query: ?max-keys=2&prefix=J
+        
+        Expected CanonicalRequest:
+        GET
+        /
+        max-keys=2&prefix=J
+        host:examplebucket.s3.amazonaws.com
+        x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        x-amz-date:20130524T000000Z
+        
+        host;x-amz-content-sha256;x-amz-date
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
         )
         
         req = Request(
@@ -476,25 +724,151 @@ class TestAWS4AuthTestVectors:
             'https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J',
             headers={
                 'host': 'examplebucket.s3.amazonaws.com',
-                'x-amz-content-sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-                'x-amz-date': '20130524T000000Z'
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
             }
         )
         
         prepared = req.prepare()
         
         canonical_request, _, _, _ = auth._build_canonical_request(
-            prepared, '20130524T000000Z', '20130524'
+            prepared, self.AMZDATE, self.DATESTAMP
         )
         
         lines = canonical_request.split('\n')
+        assert len(lines) == 9
+        
         assert lines[0] == 'GET'
         assert lines[1] == '/'
+        assert lines[2] == 'max-keys=2&prefix=J'
+        assert lines[3] == 'host:examplebucket.s3.amazonaws.com'
+        assert lines[4] == f'x-amz-content-sha256:{self.EMPTY_BODY_HASH}'
+        assert lines[5] == f'x-amz-date:{self.AMZDATE}'
+        assert lines[6] == ''
+        assert lines[7] == 'host;x-amz-content-sha256;x-amz-date'
+        assert lines[8] == self.EMPTY_BODY_HASH
+    
+    def test_list_objects_exact_signature(self):
+        """Test List Objects example - exact signature.
         
-        query_parts = lines[2].split('&')
-        assert len(query_parts) == 2
-        assert 'max-keys=2' in query_parts
-        assert 'prefix=J' in query_parts
+        Expected StringToSign hash: df57d21db20da04d7fa30298dd4488ba3a2b47ca3a489c74750e0f1e7df1b9b7
+        Expected Signature: 34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        string_to_sign, _ = auth._build_string_to_sign(
+            canonical_request, self.AMZDATE, self.DATESTAMP
+        )
+        
+        expected_canonical_hash = 'df57d21db20da04d7fa30298dd4488ba3a2b47ca3a489c74750e0f1e7df1b9b7'
+        
+        lines = string_to_sign.split('\n')
+        assert lines[3] == expected_canonical_hash
+        
+        signing_key = auth._get_signature_key(self.DATESTAMP)
+        signature = self._sign(signing_key, string_to_sign).hex().lower()
+        
+        expected_signature = '34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7'
+        
+        assert signature == expected_signature
+    
+    def test_query_string_sorting_by_encoded_key(self):
+        """Test that query string is sorted by encoded key, not raw key.
+        
+        AWS SigV4 spec says: "You must also sort the parameters in the canonical 
+        query string alphabetically by key name. The sorting occurs after encoding."
+        
+        For example: 'a+b' vs 'a b' when encoded:
+        - 'a+b' encodes to 'a%2Bb'
+        - 'a b' encodes to 'a%20b'
+        Sorted order should be: 'a%20b' < 'a%2Bb'
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/?a+b=1&a b=2',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        lines = canonical_request.split('\n')
+        query_string = lines[2]
+        
+        assert 'a%20b=2' in query_string
+        assert 'a%2Bb=1' in query_string
+        
+        parts = query_string.split('&')
+        assert parts[0] == 'a%20b=2'
+        assert parts[1] == 'a%2Bb=1'
+    
+    def test_duplicate_query_keys(self):
+        """Test handling of duplicate query keys.
+        
+        AWS SigV4 requires preserving duplicate keys and sorting them properly.
+        """
+        auth = AWS4Auth(
+            access_key=self.TEST_CREDENTIALS['access_key'],
+            secret_key=self.TEST_CREDENTIALS['secret_key'],
+            region=self.REGION,
+            service=self.SERVICE
+        )
+        
+        req = Request(
+            'GET',
+            'https://examplebucket.s3.amazonaws.com/?tag=a&tag=b',
+            headers={
+                'host': 'examplebucket.s3.amazonaws.com',
+                'x-amz-content-sha256': self.EMPTY_BODY_HASH,
+                'x-amz-date': self.AMZDATE
+            }
+        )
+        
+        prepared = req.prepare()
+        
+        canonical_request, _, _, _ = auth._build_canonical_request(
+            prepared, self.AMZDATE, self.DATESTAMP
+        )
+        
+        lines = canonical_request.split('\n')
+        query_string = lines[2]
+        
+        assert query_string == 'tag=a&tag=b'
 
 
 class TestAWS4AuthEdgeCases:
@@ -583,9 +957,9 @@ class TestAWS4AuthEdgeCases:
             service='s3'
         )
         
-        from urllib3.util import parse_url
+        from urllib.parse import urlsplit
         
-        parsed = parse_url('https://examplebucket.s3.amazonaws.com:8443/test.txt')
+        parsed = urlsplit('https://examplebucket.s3.amazonaws.com:8443/test.txt')
         host = auth._get_host(parsed)
         
         assert host == 'examplebucket.s3.amazonaws.com:8443'
@@ -599,9 +973,9 @@ class TestAWS4AuthEdgeCases:
             service='s3'
         )
         
-        from urllib3.util import parse_url
+        from urllib.parse import urlsplit
         
-        parsed = parse_url('https://examplebucket.s3.amazonaws.com:443/test.txt')
+        parsed = urlsplit('https://examplebucket.s3.amazonaws.com:443/test.txt')
         host = auth._get_host(parsed)
         
         assert host == 'examplebucket.s3.amazonaws.com'

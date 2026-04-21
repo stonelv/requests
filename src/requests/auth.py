@@ -407,35 +407,88 @@ class AWS4Auth(AuthBase):
         k_signing = self._sign(k_service, 'aws4_request')
         return k_signing
     
-    def _uri_encode(self, text, encode_slash=True):
+    def _uri_encode(self, text):
         """URI encode according to AWS SigV4 rules.
         
         URI encode every byte except: A-Z, a-z, 0-9, '-', '.', '_', '~'
         Space is encoded as %20 (not +).
-        Forward slash in object key names for S3 is not encoded.
-        """
-        safe_chars = '-._~'
-        if not encode_slash:
-            safe_chars += '/'
+        Hexadecimal letters must be uppercase (e.g., %2F, not %2f).
         
-        return quote(text, safe=safe_chars)
+        Note: This function does NOT encode forward slash '/'. 
+        Use encode_slash parameter in higher-level methods if needed.
+        """
+        try:
+            text = text.decode('utf-8')
+        except (UnicodeDecodeError, AttributeError):
+            pass
+        
+        if isinstance(text, str):
+            text = text.encode('utf-8')
+        
+        hex_chars = '0123456789ABCDEF'
+        result = []
+        for byte in text:
+            c = chr(byte)
+            if ('A' <= c <= 'Z' or 'a' <= c <= 'z' or '0' <= c <= '9' or
+                c in '-._~'):
+                result.append(c)
+            else:
+                result.append('%')
+                result.append(hex_chars[(byte >> 4) & 0xF])
+                result.append(hex_chars[byte & 0xF])
+        
+        return ''.join(result)
+    
+    def _uri_decode(self, text):
+        """URI decode a string, handling percent-encoded characters."""
+        result = []
+        i = 0
+        while i < len(text):
+            if text[i] == '%' and i + 2 < len(text):
+                try:
+                    result.append(chr(int(text[i+1:i+3], 16)))
+                    i += 3
+                    continue
+                except ValueError:
+                    pass
+            result.append(text[i])
+            i += 1
+        return ''.join(result)
+    
+    def _normalize_and_encode_path_segment(self, segment):
+        """Normalize and encode a single path segment.
+        
+        First decode any percent-encoded characters, then re-encode
+        according to AWS SigV4 rules.
+        """
+        decoded = self._uri_decode(segment)
+        return self._uri_encode(decoded)
     
     def _normalize_path(self, path):
         """Normalize URI path for SigV4.
         
         For S3: Do NOT normalize paths (e.g., keep double slashes).
         For other services: Remove redundant slashes and resolve . and ..
-        """
-        if self.service == 's3':
-            if not path:
-                return '/'
-            return path
         
-        if not path:
-            return '/'
+        Returns normalized path segments list, NOT including leading/trailing empty segments.
+        """
+        if not path or path == '/':
+            return []
+        
+        raw_segments = path.split('/')
+        
+        if self.service == 's3':
+            segments = []
+            for i, seg in enumerate(raw_segments):
+                if i == 0 and seg == '':
+                    continue
+                if i == len(raw_segments) - 1 and seg == '':
+                    continue
+                segments.append(seg)
+            return segments
         
         segments = []
-        for segment in path.split('/'):
+        for segment in raw_segments:
             if segment == '' or segment == '.':
                 continue
             elif segment == '..':
@@ -444,9 +497,38 @@ class AWS4Auth(AuthBase):
             else:
                 segments.append(segment)
         
-        result = '/' + '/'.join(segments)
+        return segments
+    
+    def _build_canonical_uri(self, path):
+        """Build CanonicalURI according to AWS SigV4 rules.
+        
+        Rules:
+        1. The forward slash '/' in the absolute path is NOT encoded
+        2. Each path segment is individually URI-encoded
+        3. First decode any percent-encoded characters, then re-encode
+        4. For S3: path normalization is NOT performed
+        5. For other services: path is normalized (resolve . and ..)
+        
+        Returns the canonical URI string, always starting with '/'.
+        """
+        if not path or path == '':
+            return '/'
+        
+        segments = self._normalize_path(path)
+        
+        if not segments:
+            return '/'
+        
+        encoded_segments = []
+        for segment in segments:
+            encoded = self._normalize_and_encode_path_segment(segment)
+            encoded_segments.append(encoded)
+        
+        result = '/' + '/'.join(encoded_segments)
+        
         if path.endswith('/') and not result.endswith('/'):
             result += '/'
+        
         return result
     
     def _get_host(self, parsed_url):
@@ -458,66 +540,78 @@ class AWS4Auth(AuthBase):
                 host = f'{host}:{parsed_url.port}'
         return host
     
-    def _parse_query_string(self, query_string):
-        """Parse query string into a sorted dictionary.
+    def _parse_query_string_raw(self, query_string):
+        """Parse query string preserving duplicate keys and order.
         
-        Returns a list of (key, value) tuples sorted by key.
-        If a key has no value, value is an empty string.
+        Returns a list of (raw_key, raw_value) tuples.
+        - If a key has no '=' (like '?acl'), value is None
+        - If a key has '=' but empty value (like '?key='), value is ''
         """
         if not query_string:
             return []
         
-        params = parse_qs(query_string, keep_blank_values=True)
-        sorted_items = []
-        for key in sorted(params.keys()):
-            values = params[key]
-            if not values:
-                sorted_items.append((key, ''))
+        items = []
+        for param in query_string.split('&'):
+            if '=' in param:
+                key, value = param.split('=', 1)
             else:
-                for value in sorted(values):
-                    sorted_items.append((key, value))
+                key = param
+                value = None
+            
+            key_decoded = self._uri_decode(key)
+            if value is None:
+                value_decoded = None
+            else:
+                value_decoded = self._uri_decode(value)
+            
+            items.append((key_decoded, value_decoded))
         
-        return sorted_items
+        return items
     
     def _build_canonical_query_string(self, r, amzdate, datestamp, signed_headers_str=None):
-        """Build canonical query string.
+        """Build canonical query string according to AWS SigV4 rules.
         
-        For header-based auth: just the existing query params.
-        For query-string auth: add X-Amz-* params.
+        Rules:
+        1. Decode any percent-encoded characters first
+        2. URI-encode each name and value individually (uppercase hex)
+        3. Sort alphabetically by encoded name, then by encoded value
+        4. For subresources with no value (like '?acl'), use '=' with empty value
         """
         parsed = urlsplit(r.url)
-        query_params = self._parse_query_string(parsed.query)
+        query_params = self._parse_query_string_raw(parsed.query)
         
-        if not self.include_in_query:
-            if not query_params:
-                return ''
+        if self.include_in_query:
+            credential = f'{self.access_key}/{datestamp}/{self.region}/{self.service}/aws4_request'
             
-            parts = []
-            for key, value in query_params:
-                encoded_key = self._uri_encode(key)
-                encoded_value = self._uri_encode(value)
-                parts.append(f'{encoded_key}={encoded_value}')
-            return '&'.join(parts)
+            query_params.append(('X-Amz-Algorithm', self.ALGORITHM))
+            query_params.append(('X-Amz-Credential', credential))
+            query_params.append(('X-Amz-Date', amzdate))
+            query_params.append(('X-Amz-Expires', str(self.expires)))
+            
+            if signed_headers_str:
+                query_params.append(('X-Amz-SignedHeaders', signed_headers_str))
+            
+            if self.session_token:
+                query_params.append(('X-Amz-Security-Token', self.session_token))
         
-        credential = f'{self.access_key}/{datestamp}/{self.region}/{self.service}/aws4_request'
+        if not query_params and not self.include_in_query:
+            return ''
         
-        query_params.append(('X-Amz-Algorithm', self.ALGORITHM))
-        query_params.append(('X-Amz-Credential', credential))
-        query_params.append(('X-Amz-Date', amzdate))
-        query_params.append(('X-Amz-Expires', str(self.expires)))
-        
-        if signed_headers_str:
-            query_params.append(('X-Amz-SignedHeaders', signed_headers_str))
-        
-        if self.session_token:
-            query_params.append(('X-Amz-Security-Token', self.session_token))
-        
-        query_params.sort(key=lambda x: x[0])
-        
-        parts = []
+        encoded_items = []
         for key, value in query_params:
             encoded_key = self._uri_encode(key)
-            encoded_value = self._uri_encode(value)
+            
+            if value is None:
+                encoded_value = ''
+            else:
+                encoded_value = self._uri_encode(value)
+            
+            encoded_items.append((encoded_key, encoded_value))
+        
+        encoded_items.sort(key=lambda x: (x[0], x[1]))
+        
+        parts = []
+        for encoded_key, encoded_value in encoded_items:
             parts.append(f'{encoded_key}={encoded_value}')
         
         return '&'.join(parts)
@@ -621,8 +715,7 @@ class AWS4Auth(AuthBase):
         """
         parsed = urlsplit(r.url)
         
-        path = self._normalize_path(parsed.path)
-        canonical_uri = self._uri_encode(path, encode_slash=(self.service != 's3'))
+        canonical_uri = self._build_canonical_uri(parsed.path)
         
         headers_to_sign, signed_headers = self._get_headers_to_sign(r, parsed, amzdate)
         canonical_headers = self._build_canonical_headers(headers_to_sign)
