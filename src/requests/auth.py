@@ -18,6 +18,12 @@ from .compat import basestring, str, urlparse
 from .cookies import extract_cookies_to_jar
 from .utils import parse_dict_header
 
+try:
+    from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+except ImportError:
+    from urllib import quote
+    from urlparse import parse_qs, urlsplit, urlunsplit
+
 CONTENT_TYPE_FORM_URLENCODED = "application/x-www-form-urlencoded"
 CONTENT_TYPE_MULTI_PART = "multipart/form-data"
 
@@ -312,3 +318,446 @@ class HTTPDigestAuth(AuthBase):
 
     def __ne__(self, other):
         return not self == other
+
+
+class AWS4Auth(AuthBase):
+    """Attaches AWS Signature Version 4 Authentication to the given Request object.
+    
+    AWS Signature Version 4 (SigV4) is the AWS signing protocol for adding
+    authentication information to AWS API requests.
+    
+    :param access_key: AWS access key ID
+    :param secret_key: AWS secret access key
+    :param region: AWS region (e.g., 'us-east-1', 'eu-west-1')
+    :param service: AWS service name (e.g., 's3', 'ec2', 'dynamodb')
+    :param session_token: Optional session token for temporary credentials
+    :param include_in_query: If True, include signature in query string
+                              (for presigned URLs). Default is False (use headers).
+    :param expires: Expiration time in seconds for presigned URLs.
+                    Default is 3600 (1 hour). Maximum is 604800 (7 days).
+    
+    Usage::
+      >>> import requests
+      >>> from requests.auth import AWS4Auth
+      >>> auth = AWS4Auth(
+      ...     access_key='AKIAIOSFODNN7EXAMPLE',
+      ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      ...     region='us-east-1',
+      ...     service='s3'
+      ... )
+      >>> r = requests.get(
+      ...     'https://examplebucket.s3.amazonaws.com/test.txt',
+      ...     auth=auth
+      ... )
+    
+    For presigned URLs (query string authentication)::
+      >>> auth = AWS4Auth(
+      ...     access_key='AKIAIOSFODNN7EXAMPLE',
+      ...     secret_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      ...     region='us-east-1',
+      ...     service='s3',
+      ...     include_in_query=True,
+      ...     expires=86400
+      ... )
+    """
+    
+    ALGORITHM = 'AWS4-HMAC-SHA256'
+    UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD'
+    
+    def __init__(self, access_key, secret_key, region, service,
+                 session_token=None, include_in_query=False, expires=3600):
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.region = region
+        self.service = service
+        self.session_token = session_token
+        self.include_in_query = include_in_query
+        self.expires = expires
+        
+        if expires < 1 or expires > 604800:
+            raise ValueError(
+                'expires must be between 1 and 604800 seconds (7 days)'
+            )
+    
+    def __eq__(self, other):
+        return all([
+            self.access_key == getattr(other, 'access_key', None),
+            self.secret_key == getattr(other, 'secret_key', None),
+            self.region == getattr(other, 'region', None),
+            self.service == getattr(other, 'service', None),
+            self.session_token == getattr(other, 'session_token', None),
+            self.include_in_query == getattr(other, 'include_in_query', None),
+            self.expires == getattr(other, 'expires', None),
+        ])
+    
+    def __ne__(self, other):
+        return not self == other
+    
+    def _sign(self, key, msg):
+        """Sign a message with a key using HMAC-SHA256."""
+        import hmac
+        return hmac.new(key, msg.encode('utf-8'), hashlib.sha256).digest()
+    
+    def _get_signature_key(self, date_stamp):
+        """Generate the signing key scoped to region, service, and date."""
+        key = ('AWS4' + self.secret_key).encode('utf-8')
+        k_date = self._sign(key, date_stamp)
+        k_region = self._sign(k_date, self.region)
+        k_service = self._sign(k_region, self.service)
+        k_signing = self._sign(k_service, 'aws4_request')
+        return k_signing
+    
+    def _uri_encode(self, text, encode_slash=True):
+        """URI encode according to AWS SigV4 rules.
+        
+        URI encode every byte except: A-Z, a-z, 0-9, '-', '.', '_', '~'
+        Space is encoded as %20 (not +).
+        Forward slash in object key names for S3 is not encoded.
+        """
+        safe_chars = '-._~'
+        if not encode_slash:
+            safe_chars += '/'
+        
+        return quote(text, safe=safe_chars)
+    
+    def _normalize_path(self, path):
+        """Normalize URI path for SigV4.
+        
+        For S3: Do NOT normalize paths (e.g., keep double slashes).
+        For other services: Remove redundant slashes and resolve . and ..
+        """
+        if self.service == 's3':
+            if not path:
+                return '/'
+            return path
+        
+        if not path:
+            return '/'
+        
+        segments = []
+        for segment in path.split('/'):
+            if segment == '' or segment == '.':
+                continue
+            elif segment == '..':
+                if segments:
+                    segments.pop()
+            else:
+                segments.append(segment)
+        
+        result = '/' + '/'.join(segments)
+        if path.endswith('/') and not result.endswith('/'):
+            result += '/'
+        return result
+    
+    def _get_host(self, parsed_url):
+        """Extract host from parsed URL, including port if non-default."""
+        host = parsed_url.hostname
+        if parsed_url.port:
+            default_ports = {'http': 80, 'https': 443}
+            if parsed_url.port != default_ports.get(parsed_url.scheme):
+                host = f'{host}:{parsed_url.port}'
+        return host
+    
+    def _parse_query_string(self, query_string):
+        """Parse query string into a sorted dictionary.
+        
+        Returns a list of (key, value) tuples sorted by key.
+        If a key has no value, value is an empty string.
+        """
+        if not query_string:
+            return []
+        
+        params = parse_qs(query_string, keep_blank_values=True)
+        sorted_items = []
+        for key in sorted(params.keys()):
+            values = params[key]
+            if not values:
+                sorted_items.append((key, ''))
+            else:
+                for value in sorted(values):
+                    sorted_items.append((key, value))
+        
+        return sorted_items
+    
+    def _build_canonical_query_string(self, r, amzdate, datestamp, signed_headers_str=None):
+        """Build canonical query string.
+        
+        For header-based auth: just the existing query params.
+        For query-string auth: add X-Amz-* params.
+        """
+        parsed = urlsplit(r.url)
+        query_params = self._parse_query_string(parsed.query)
+        
+        if not self.include_in_query:
+            if not query_params:
+                return ''
+            
+            parts = []
+            for key, value in query_params:
+                encoded_key = self._uri_encode(key)
+                encoded_value = self._uri_encode(value)
+                parts.append(f'{encoded_key}={encoded_value}')
+            return '&'.join(parts)
+        
+        credential = f'{self.access_key}/{datestamp}/{self.region}/{self.service}/aws4_request'
+        
+        query_params.append(('X-Amz-Algorithm', self.ALGORITHM))
+        query_params.append(('X-Amz-Credential', credential))
+        query_params.append(('X-Amz-Date', amzdate))
+        query_params.append(('X-Amz-Expires', str(self.expires)))
+        
+        if signed_headers_str:
+            query_params.append(('X-Amz-SignedHeaders', signed_headers_str))
+        
+        if self.session_token:
+            query_params.append(('X-Amz-Security-Token', self.session_token))
+        
+        query_params.sort(key=lambda x: x[0])
+        
+        parts = []
+        for key, value in query_params:
+            encoded_key = self._uri_encode(key)
+            encoded_value = self._uri_encode(value)
+            parts.append(f'{encoded_key}={encoded_value}')
+        
+        return '&'.join(parts)
+    
+    def _get_payload_hash(self, r):
+        """Get the SHA256 hash of the request payload.
+        
+        For S3 with query-string auth: use UNSIGNED-PAYLOAD.
+        Otherwise: hash the body content.
+        """
+        if self.service == 's3' and self.include_in_query:
+            return self.UNSIGNED_PAYLOAD
+        
+        body = r.body or b''
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        
+        return hashlib.sha256(body).hexdigest().lower()
+    
+    def _get_headers_to_sign(self, r, parsed_url, amzdate):
+        """Get the headers that need to be signed.
+        
+        Returns a dictionary of headers, and a list of signed header names.
+        """
+        from .structures import CaseInsensitiveDict
+        
+        headers = CaseInsensitiveDict(r.headers.copy() if r.headers else {})
+        
+        host = self._get_host(parsed_url)
+        if 'host' not in headers:
+            headers['host'] = host
+        
+        if not self.include_in_query:
+            if 'x-amz-date' not in headers:
+                headers['x-amz-date'] = amzdate
+            
+            if self.session_token and 'x-amz-security-token' not in headers:
+                headers['x-amz-security-token'] = self.session_token
+            
+            if self.service == 's3':
+                payload_hash = self._get_payload_hash(r)
+                if 'x-amz-content-sha256' not in headers:
+                    headers['x-amz-content-sha256'] = payload_hash
+        
+        signed_headers = []
+        headers_to_sign = {}
+        
+        for header_name in sorted(headers.keys()):
+            header_name_lower = header_name.lower()
+            
+            should_include = False
+            if header_name_lower == 'host':
+                should_include = True
+            elif header_name_lower.startswith('x-amz-'):
+                if self.include_in_query and header_name_lower in ['x-amz-content-sha256']:
+                    pass
+                else:
+                    should_include = True
+            elif header_name_lower in ['content-type', 'content-md5', 'range']:
+                should_include = True
+            
+            if should_include:
+                value = headers[header_name]
+                if isinstance(value, str):
+                    value = ' '.join(value.strip().split())
+                headers_to_sign[header_name_lower] = value
+                signed_headers.append(header_name_lower)
+        
+        return headers_to_sign, signed_headers
+    
+    def _build_canonical_headers(self, headers_to_sign):
+        """Build canonical headers string.
+        
+        Format: lowercase(header_name):trim(value)\n
+        Headers sorted alphabetically by name.
+        """
+        parts = []
+        for header_name in sorted(headers_to_sign.keys()):
+            value = headers_to_sign[header_name]
+            parts.append(f'{header_name}:{value}\n')
+        return ''.join(parts)
+    
+    def _build_signed_headers(self, signed_headers):
+        """Build signed headers string.
+        
+        Format: lowercase(header1);lowercase(header2);...
+        Sorted alphabetically.
+        """
+        return ';'.join(sorted(signed_headers))
+    
+    def _build_canonical_request(self, r, amzdate, datestamp):
+        """Build the canonical request.
+        
+        Format:
+        <HTTPMethod>\n
+        <CanonicalURI>\n
+        <CanonicalQueryString>\n
+        <CanonicalHeaders>\n
+        <SignedHeaders>\n
+        <HashedPayload>
+        """
+        parsed = urlsplit(r.url)
+        
+        path = self._normalize_path(parsed.path)
+        canonical_uri = self._uri_encode(path, encode_slash=(self.service != 's3'))
+        
+        headers_to_sign, signed_headers = self._get_headers_to_sign(r, parsed, amzdate)
+        canonical_headers = self._build_canonical_headers(headers_to_sign)
+        signed_headers_str = self._build_signed_headers(signed_headers)
+        
+        canonical_query_string = self._build_canonical_query_string(
+            r, amzdate, datestamp, signed_headers_str
+        )
+        
+        payload_hash = self._get_payload_hash(r)
+        
+        canonical_request = (
+            f'{r.method}\n'
+            f'{canonical_uri}\n'
+            f'{canonical_query_string}\n'
+            f'{canonical_headers}\n'
+            f'{signed_headers_str}\n'
+            f'{payload_hash}'
+        )
+        
+        return canonical_request, headers_to_sign, signed_headers_str, canonical_query_string
+    
+    def _build_string_to_sign(self, canonical_request, amzdate, datestamp):
+        """Build the string to sign.
+        
+        Format:
+        AWS4-HMAC-SHA256\n
+        <timestamp>\n
+        <scope>\n
+        <SHA256(canonical_request)>
+        """
+        scope = f'{datestamp}/{self.region}/{self.service}/aws4_request'
+        
+        canonical_request_hash = hashlib.sha256(
+            canonical_request.encode('utf-8')
+        ).hexdigest().lower()
+        
+        string_to_sign = (
+            f'{self.ALGORITHM}\n'
+            f'{amzdate}\n'
+            f'{scope}\n'
+            f'{canonical_request_hash}'
+        )
+        
+        return string_to_sign, scope
+    
+    def _get_timestamp_from_headers(self, r):
+        """Get timestamp from headers if present, otherwise use current time."""
+        headers = r.headers or {}
+        
+        if 'x-amz-date' in headers:
+            amzdate = headers['x-amz-date']
+            datestamp = amzdate[:8]
+            return amzdate, datestamp
+        
+        if 'Date' in headers:
+            from email.utils import parsedate_to_datetime
+            try:
+                dt = parsedate_to_datetime(headers['Date'])
+                amzdate = dt.strftime('%Y%m%dT%H%M%SZ')
+                datestamp = dt.strftime('%Y%m%d')
+                return amzdate, datestamp
+            except (ValueError, TypeError):
+                pass
+        
+        return self._get_current_timestamp()
+    
+    def _get_current_timestamp(self):
+        """Get current timestamp in ISO 8601 format and date stamp."""
+        from datetime import datetime, timezone
+        
+        now = datetime.now(timezone.utc)
+        amzdate = now.strftime('%Y%m%dT%H%M%SZ')
+        datestamp = now.strftime('%Y%m%d')
+        
+        return amzdate, datestamp
+    
+    def _apply_signature_to_headers(self, r, signature, scope, signed_headers_str,
+                                     headers_to_sign):
+        """Apply signature to request headers."""
+        for header_name, header_value in headers_to_sign.items():
+            if header_name not in r.headers:
+                r.headers[header_name] = header_value
+        
+        credential = f'{self.access_key}/{scope}'
+        auth_header = (
+            f'{self.ALGORITHM} '
+            f'Credential={credential},'
+            f'SignedHeaders={signed_headers_str},'
+            f'Signature={signature}'
+        )
+        r.headers['Authorization'] = auth_header
+        
+        return r
+    
+    def _apply_signature_to_query(self, r, signature, canonical_query_string):
+        """Apply signature to request URL query string."""
+        parsed = urlsplit(r.url)
+        
+        new_query = f'{canonical_query_string}&X-Amz-Signature={signature}'
+        
+        new_url = urlunsplit((
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            new_query,
+            parsed.fragment
+        ))
+        
+        r.url = new_url
+        
+        return r
+    
+    def __call__(self, r):
+        """Sign the request."""
+        amzdate, datestamp = self._get_timestamp_from_headers(r)
+        
+        (canonical_request, 
+         headers_to_sign, 
+         signed_headers_str, 
+         canonical_query_string) = self._build_canonical_request(r, amzdate, datestamp)
+        
+        string_to_sign, scope = self._build_string_to_sign(
+            canonical_request, amzdate, datestamp
+        )
+        
+        signing_key = self._get_signature_key(datestamp)
+        
+        signature = self._sign(signing_key, string_to_sign).hex().lower()
+        
+        if self.include_in_query:
+            r = self._apply_signature_to_query(r, signature, canonical_query_string)
+        else:
+            r = self._apply_signature_to_headers(
+                r, signature, scope, signed_headers_str, headers_to_sign
+            )
+        
+        return r
