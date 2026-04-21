@@ -133,6 +133,78 @@ def dict_to_sequence(d):
     return d
 
 
+def flatten_params(
+    data,
+    repeat_key=False,
+    empty_value="omit",
+    sort_keys=False,
+    encoding="utf-8",
+    safe="",
+):
+    """Flatten nested dict/list/tuple into a list of key-value pairs for querystring.
+
+    This function handles nested data structures and converts them into a flat
+    list of (key, value) tuples suitable for URL encoding.
+
+    :param data: The data to flatten. Can be dict, list, or tuple.
+    :param repeat_key: If True, list values will be encoded as repeated keys
+                        (e.g., 'key=1&key=2'). If False, list values will be
+                        encoded with indices (e.g., 'key[0]=1&key[1]=2').
+                        Defaults to False.
+    :param empty_value: Strategy for handling empty/null values:
+                        - 'omit': Skip empty values entirely (default)
+                        - 'empty': Include key with empty value (e.g., 'key=')
+                        - 'null': Include key with 'null' value (e.g., 'key=null')
+    :param sort_keys: If True, sort the keys alphabetically. Defaults to False.
+    :param encoding: Encoding to use for string values. Defaults to 'utf-8'.
+    :param safe: Characters that don't need to be URL-encoded. Defaults to empty string.
+    :return: A list of (key, value) tuples.
+    :rtype: list
+    """
+
+    def _flatten(value, prefix=""):
+        result = []
+
+        if isinstance(value, Mapping):
+            items = sorted(value.items()) if sort_keys else value.items()
+            for k, v in items:
+                new_key = f"{prefix}[{k}]" if prefix else k
+                result.extend(_flatten(v, new_key))
+        elif isinstance(value, (list, tuple)):
+            if repeat_key:
+                for v in value:
+                    result.extend(_flatten(v, prefix))
+            else:
+                for i, v in enumerate(value):
+                    new_key = f"{prefix}[{i}]" if prefix else str(i)
+                    result.extend(_flatten(v, new_key))
+        else:
+            if value is None:
+                if empty_value == "empty":
+                    result.append((prefix, ""))
+                elif empty_value == "null":
+                    result.append((prefix, "null"))
+            elif value == "" or value == [] or value == {}:
+                if empty_value == "empty":
+                    result.append((prefix, ""))
+                elif empty_value == "null":
+                    result.append((prefix, "null"))
+            else:
+                result.append((prefix, value))
+
+        return result
+
+    if data is None:
+        return []
+
+    flattened = _flatten(data)
+
+    if sort_keys:
+        flattened = sorted(flattened, key=lambda x: x[0])
+
+    return flattened
+
+
 def super_len(o):
     total_length = None
     current_position = 0
