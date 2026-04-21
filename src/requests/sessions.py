@@ -799,6 +799,7 @@ class Session(SessionRedirectMixin):
         url,
         path,
         resume=False,
+        resume_fallback="error",
         chunk_size=8192,
         verify_checks=True,
         **kwargs,
@@ -810,68 +811,116 @@ class Session(SessionRedirectMixin):
         :param path: Local path where the file will be saved.
         :param resume: If True, attempt to resume a partial download
             using Range requests. Defaults to False.
+        :param resume_fallback: Behavior when resume is requested but
+            server does not support Range requests or returns incorrect
+            Content-Range. Options:
+            - 'error' (default): Raise ResumeNotSupportedError
+            - 'retry': Automatically retry without Range request,
+              overwriting any existing file
         :param chunk_size: Size of chunks to use when streaming the
             response content. Defaults to 8192 bytes.
         :param verify_checks: If True, verify downloaded content using
             Content-Length and ETag headers when available. Defaults to True.
-        :param \*\*kwargs: Optional arguments that ``request`` takes.
+        :param **kwargs: Optional arguments that ``request`` takes.
         :return: A dictionary with download information:
             - 'url': The final URL after any redirects
             - 'path': The local path where the file was saved
             - 'size': Total size of the downloaded file in bytes
             - 'resumed': Whether the download was resumed
             - 'etag': The ETag of the resource (if available)
+            - 'etag_verified': Whether ETag verification was performed and passed
             - 'content_length': The expected Content-Length (if available)
         :rtype: dict
 
         Usage::
 
           >>> import requests
-          >>> requests.download('https://example.com/file.zip', 'file.zip')
+          >>> # Basic download
+          >>> result = requests.download('https://example.com/file.zip', 'file.zip')
           >>> # Resume a partial download
-          >>> requests.download('https://example.com/file.zip', 'file.zip', resume=True)
+          >>> result = requests.download('https://example.com/file.zip', 'file.zip', resume=True)
+          >>> # Resume with fallback to retry if server doesn't support Range
+          >>> result = requests.download('https://example.com/file.zip', 'file.zip',
+          ...                           resume=True, resume_fallback='retry')
         """
-        import hashlib
         import os
+        import re
+
+        if resume_fallback not in ("error", "retry"):
+            raise ValueError(
+                f"resume_fallback must be 'error' or 'retry', got {resume_fallback!r}"
+            )
 
         path = os.path.expanduser(path)
         file_exists = os.path.exists(path)
         file_size = os.path.getsize(path) if file_exists else 0
+
+        should_send_range = resume and file_exists and file_size > 0
+        range_requested = False
         resumed = False
+        etag_verified = False
         expected_etag = None
         expected_content_length = None
+        resp = None
 
-        headers = kwargs.pop("headers", {})
+        original_headers = kwargs.pop("headers", {})
 
-        if resume and file_exists and file_size > 0:
-            headers["Range"] = f"bytes={file_size}-"
+        while True:
+            headers = original_headers.copy()
+            if should_send_range:
+                headers["Range"] = f"bytes={file_size}-"
+                range_requested = True
 
-        kwargs["headers"] = headers
-        kwargs["stream"] = True
+            kwargs["headers"] = headers
+            kwargs["stream"] = True
 
-        resp = self.get(url, **kwargs)
-        resp.raise_for_status()
+            resp = self.get(url, **kwargs)
+            resp.raise_for_status()
 
-        if resume and resp.status_code == 206:
-            content_range = resp.headers.get("Content-Range", "")
-            if content_range.startswith("bytes "):
-                range_info = content_range.split(" ")[1]
-                if "/" in range_info:
-                    start_end, total = range_info.split("/")
-                    if "-" in start_end:
-                        start, _ = start_end.split("-")
-                        if int(start) == file_size:
-                            resumed = True
-                            if total != "*":
-                                expected_content_length = int(total)
+            if range_requested:
+                if resp.status_code == 206:
+                    content_range = resp.headers.get("Content-Range", "")
+                    range_match = False
+                    if content_range.startswith("bytes "):
+                        range_info = content_range.split(" ")[1]
+                        if "/" in range_info:
+                            start_end, total = range_info.split("/")
+                            if "-" in start_end:
+                                start, _ = start_end.split("-")
+                                try:
+                                    if int(start) == file_size:
+                                        range_match = True
+                                        resumed = True
+                                        if total != "*":
+                                            expected_content_length = int(total)
+                                except ValueError:
+                                    pass
 
-        if resume and resp.status_code == 200 and file_size > 0:
-            accept_ranges = resp.headers.get("Accept-Ranges", "")
-            if accept_ranges.lower() == "none":
-                raise ResumeNotSupportedError(
-                    "Server does not support Range requests",
-                    response=resp,
-                )
+                    if not range_match:
+                        resp.close()
+                        raise ResumeNotSupportedError(
+                            f"Server returned Content-Range {content_range!r} "
+                            f"but expected start at {file_size}",
+                            response=resp,
+                        )
+                    break
+
+                elif resp.status_code == 200:
+                    resp.close()
+                    if resume_fallback == "error":
+                        raise ResumeNotSupportedError(
+                            "Server ignored Range request (returned 200 instead of 206)",
+                            response=resp,
+                        )
+                    else:
+                        should_send_range = False
+                        range_requested = False
+                        file_exists = False
+                        file_size = 0
+                else:
+                    break
+            else:
+                break
 
         if verify_checks:
             expected_etag = resp.headers.get("ETag")
@@ -884,13 +933,11 @@ class Session(SessionRedirectMixin):
                         expected_content_length = None
 
         mode = "ab" if resumed else "wb"
-        bytes_downloaded = 0
 
         with open(path, mode) as f:
             for chunk in resp.iter_content(chunk_size=chunk_size):
                 if chunk:
                     f.write(chunk)
-                    bytes_downloaded += len(chunk)
 
         resp.close()
 
@@ -904,23 +951,29 @@ class Session(SessionRedirectMixin):
                     response=resp,
                 )
 
-            if expected_etag and expected_etag.startswith('"'):
-                if hashlib:
-                    file_hash = self._compute_file_hash(path)
+            if expected_etag:
+                is_weak_etag = expected_etag.startswith("W/")
+                if is_weak_etag:
+                    etag_verified = False
+                else:
                     etag_value = expected_etag.strip('"')
-                    if "-" in etag_value:
-                        pass
+                    is_multipart = "-" in etag_value
+                    if is_multipart:
+                        etag_verified = False
                     else:
-                        try:
-                            int(etag_value, 16)
-                            if len(etag_value) in (32, 40, 64):
-                                if etag_value.lower() != file_hash.lower():
-                                    raise ETagMismatchError(
-                                        f"Downloaded file ETag does not match expected value",
-                                        response=resp,
-                                    )
-                        except ValueError:
-                            pass
+                        is_md5_etag = bool(
+                            re.fullmatch(r"[0-9a-fA-F]{32}", etag_value)
+                        )
+                        if is_md5_etag:
+                            file_hash = self._compute_file_hash(path)
+                            if etag_value.lower() != file_hash.lower():
+                                raise ETagMismatchError(
+                                    f"Downloaded file ETag does not match expected value",
+                                    response=resp,
+                                )
+                            etag_verified = True
+                        else:
+                            etag_verified = False
 
         return {
             "url": resp.url,
@@ -928,6 +981,7 @@ class Session(SessionRedirectMixin):
             "size": final_size,
             "resumed": resumed,
             "etag": expected_etag,
+            "etag_verified": etag_verified,
             "content_length": expected_content_length,
         }
 

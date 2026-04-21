@@ -157,7 +157,7 @@ def delete(url, **kwargs):
     return request("delete", url, **kwargs)
 
 
-def download(url, path, resume=False, chunk_size=8192, verify_checks=True, **kwargs):
+def download(url, path, resume=False, resume_fallback="error", chunk_size=8192, verify_checks=True, **kwargs):
     r"""Downloads a file from a URL to a local path with support for
     resuming interrupted downloads and content verification.
 
@@ -165,6 +165,12 @@ def download(url, path, resume=False, chunk_size=8192, verify_checks=True, **kwa
     :param path: Local path where the file will be saved.
     :param resume: If True, attempt to resume a partial download
         using Range requests. Defaults to False.
+    :param resume_fallback: Behavior when resume is requested but
+        server does not support Range requests or returns incorrect
+        Content-Range. Options:
+        - 'error' (default): Raise ResumeNotSupportedError
+        - 'retry': Automatically retry without Range request,
+          overwriting any existing file
     :param chunk_size: Size of chunks to use when streaming the
         response content. Defaults to 8192 bytes.
     :param verify_checks: If True, verify downloaded content using
@@ -180,6 +186,9 @@ def download(url, path, resume=False, chunk_size=8192, verify_checks=True, **kwa
       >>> result = requests.download('https://example.com/file.zip', 'file.zip')
       >>> # Resume a partial download
       >>> result = requests.download('https://example.com/file.zip', 'file.zip', resume=True)
+      >>> # Resume with fallback to retry if server doesn't support Range
+      >>> result = requests.download('https://example.com/file.zip', 'file.zip',
+      ...                           resume=True, resume_fallback='retry')
       >>> # Disable content verification
       >>> result = requests.download('https://example.com/file.zip', 'file.zip', verify_checks=False)
     """
@@ -188,6 +197,7 @@ def download(url, path, resume=False, chunk_size=8192, verify_checks=True, **kwa
             url=url,
             path=path,
             resume=resume,
+            resume_fallback=resume_fallback,
             chunk_size=chunk_size,
             verify_checks=verify_checks,
             **kwargs,
