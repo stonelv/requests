@@ -1154,3 +1154,182 @@ class TestFlattenParams:
         assert ("filter[status]", "pending") in result
         assert ("filter[tags]", "important") in result
         assert ("filter[tags]", "urgent") in result
+
+
+class TestNestedParamsBackwardsCompatibility:
+    """End-to-end regression tests for nested params behavior.
+
+    These tests ensure that:
+    1. Old behavior is preserved for non-nested params
+    2. New bracket notation is only used for truly nested structures
+    """
+
+    def test_simple_dict_backwards_compatible(self):
+        """Test simple dict params (old behavior)."""
+        from requests.models import RequestEncodingMixin
+
+        data = {"key1": "value1", "key2": "value2"}
+        result = RequestEncodingMixin._encode_params(data)
+        assert "key1=value1" in result
+        assert "key2=value2" in result
+
+    def test_list_of_primitives_backwards_compatible(self):
+        """Test list of primitives (old behavior: repeated keys, NOT bracket notation)."""
+        from requests.models import RequestEncodingMixin
+
+        data = {"items": ["apple", "banana", "cherry"]}
+        result = RequestEncodingMixin._encode_params(data)
+        assert "items=apple" in result
+        assert "items=banana" in result
+        assert "items=cherry" in result
+        assert "items[0]" not in result
+        assert "items[1]" not in result
+        assert "items[2]" not in result
+
+    def test_list_of_tuples_backwards_compatible(self):
+        """Test list of 2-tuples (old behavior)."""
+        from requests.models import RequestEncodingMixin
+
+        data = [("key", "value1"), ("key", "value2")]
+        result = RequestEncodingMixin._encode_params(data)
+        assert "key=value1" in result
+        assert "key=value2" in result
+
+    def test_tuple_of_tuples_backwards_compatible(self):
+        """Test tuple of 2-tuples (old behavior)."""
+        from requests.models import RequestEncodingMixin
+
+        data = (("key", "value1"), ("key", "value2"))
+        result = RequestEncodingMixin._encode_params(data)
+        assert "key=value1" in result
+        assert "key=value2" in result
+
+    def test_nested_dict_uses_bracket_notation(self):
+        """Test nested dict (new behavior: bracket notation)."""
+        from urllib.parse import unquote
+        from requests.models import RequestEncodingMixin
+
+        data = {"user": {"name": "John", "age": 30}}
+        result = RequestEncodingMixin._encode_params(data)
+        decoded = unquote(result)
+        assert "user[name]=John" in decoded
+        assert "user[age]=30" in decoded
+
+    def test_list_of_dicts_uses_bracket_notation(self):
+        """Test list of dicts (new behavior: bracket notation)."""
+        from urllib.parse import unquote
+        from requests.models import RequestEncodingMixin
+
+        data = {"users": [{"name": "John"}, {"name": "Jane"}]}
+        result = RequestEncodingMixin._encode_params(data)
+        decoded = unquote(result)
+        assert "users[0][name]=John" in decoded
+        assert "users[1][name]=Jane" in decoded
+
+    def test_nested_list_uses_bracket_notation(self):
+        """Test nested list (new behavior: bracket notation)."""
+        from urllib.parse import unquote
+        from requests.models import RequestEncodingMixin
+
+        data = {"matrix": [[1, 2], [3, 4]]}
+        result = RequestEncodingMixin._encode_params(data)
+        decoded = unquote(result)
+        assert "matrix[0][0]=1" in decoded
+        assert "matrix[0][1]=2" in decoded
+        assert "matrix[1][0]=3" in decoded
+        assert "matrix[1][1]=4" in decoded
+
+    def test_complex_nested_structure(self):
+        """Test complex nested structure (new behavior: bracket notation)."""
+        from urllib.parse import unquote
+        from requests.models import RequestEncodingMixin
+
+        data = {
+            "request": {
+                "method": "GET",
+                "filter": {
+                    "status": ["active", "pending"],
+                    "date": {
+                        "from": "2023-01-01"
+                    }
+                }
+            }
+        }
+        result = RequestEncodingMixin._encode_params(data)
+        decoded = unquote(result)
+        assert "request[method]=GET" in decoded
+        assert "request[filter][status][0]=active" in decoded
+        assert "request[filter][status][1]=pending" in decoded
+        assert "request[filter][date][from]=2023-01-01" in decoded
+
+    def test_has_nested_structure_detection(self):
+        """Test _has_nested_structure detection logic."""
+        from requests.models import RequestEncodingMixin
+
+        assert RequestEncodingMixin._has_nested_structure({"a": 1}) is False
+        assert RequestEncodingMixin._has_nested_structure({"a": [1, 2, 3]}) is False
+        assert RequestEncodingMixin._has_nested_structure([("a", 1), ("a", 2)]) is False
+        assert RequestEncodingMixin._has_nested_structure((("a", 1), ("a", 2))) is False
+
+        assert RequestEncodingMixin._has_nested_structure({"a": {"b": 1}}) is True
+        assert RequestEncodingMixin._has_nested_structure({"a": [{"b": 1}]}) is True
+        assert RequestEncodingMixin._has_nested_structure({"a": [[1, 2], [3, 4]]}) is True
+        assert RequestEncodingMixin._has_nested_structure([("a", {"b": 1})]) is True
+
+    def test_prepared_request_simple_params(self):
+        """Test PreparedRequest with simple params (old behavior)."""
+        from requests.models import PreparedRequest
+
+        p = PreparedRequest()
+        p.prepare(
+            method="GET",
+            url="http://example.com",
+            params={"items": ["apple", "banana"]}
+        )
+        assert "items=apple" in p.url
+        assert "items=banana" in p.url
+        assert "items[0]" not in p.url
+        assert "items[1]" not in p.url
+
+    def test_prepared_request_nested_params(self):
+        """Test PreparedRequest with nested params (new behavior)."""
+        from urllib.parse import unquote
+        from requests.models import PreparedRequest
+
+        p = PreparedRequest()
+        p.prepare(
+            method="GET",
+            url="http://example.com",
+            params={"user": {"name": "John", "age": 30}}
+        )
+        decoded_url = unquote(p.url)
+        assert "user[name]=John" in decoded_url
+        assert "user[age]=30" in decoded_url
+
+    def test_request_object_simple_params(self):
+        """Test Request object with simple params (old behavior)."""
+        from urllib.parse import unquote
+        from requests.models import Request
+
+        req = Request(
+            method="GET", url="http://example.com", params={"items": ["apple", "banana"]})
+        p = req.prepare()
+        assert "items=apple" in p.url
+        assert "items=banana" in p.url
+        decoded_url = unquote(p.url)
+        assert "items[0]" not in decoded_url
+        assert "items[1]" not in decoded_url
+
+    def test_request_object_nested_params(self):
+        """Test Request object with nested params (new behavior)."""
+        from urllib.parse import unquote
+        from requests.models import Request
+
+        req = Request(
+            method="GET",
+            url="http://example.com",
+            params={"user": {"name": "John"}}
+        )
+        p = req.prepare()
+        decoded_url = unquote(p.url)
+        assert "user[name]=John" in decoded_url

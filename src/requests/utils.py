@@ -138,13 +138,15 @@ def flatten_params(
     repeat_key=False,
     empty_value="omit",
     sort_keys=False,
-    encoding="utf-8",
-    safe="",
 ):
-    """Flatten nested dict/list/tuple into a list of key-value pairs for querystring.
+    """Flatten nested dict/list/tuple into a list of key-value pairs.
 
     This function handles nested data structures and converts them into a flat
     list of (key, value) tuples suitable for URL encoding.
+
+    Note: This function only returns flattened key-value pairs. It does not
+    perform URL encoding - use urllib.parse.urlencode on the result if
+    you need a query string.
 
     :param data: The data to flatten. Can be dict, list, or tuple.
     :param repeat_key: If True, list values will be encoded as repeated keys
@@ -156,8 +158,6 @@ def flatten_params(
                         - 'empty': Include key with empty value (e.g., 'key=')
                         - 'null': Include key with 'null' value (e.g., 'key=null')
     :param sort_keys: If True, sort the keys alphabetically. Defaults to False.
-    :param encoding: Encoding to use for string values. Defaults to 'utf-8'.
-    :param safe: Characters that don't need to be URL-encoded. Defaults to empty string.
     :return: A list of (key, value) tuples.
     :rtype: list
     """
